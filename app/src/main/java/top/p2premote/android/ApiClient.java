@@ -536,6 +536,12 @@ final class ApiClient {
         final String errorCode;
         final int code;
 
+        boolean isCredentialError() {
+            // A membership/device quota refusal is a business error, even on 403.
+            return code == 1001 || code == 1002 || code == 1004 || code == 1005
+                    || code == 401 || (httpStatus == 401 && code < 2000);
+        }
+
         ApiException(int httpStatus, int code, String message, String errorCode) {
             super(message);
             this.httpStatus = httpStatus;

@@ -80,6 +80,23 @@ public class ApiClientFlowTest {
         assertTrue(failed.disconnected);
     }
 
+    @Test public void expiredMembershipLoginPreservesReasonWithoutSavingSession() throws Exception {
+        Harness h = new Harness();
+        String reason = "Pro 会员或试用已到期，账号已注册 4 台设备，超过 Free 的 3 台上限，无法登录设备。请续费 Pro 后重试";
+        Connection c = h.raw(new JSONObject().put("code", 2053).put("msg", reason)
+                .put("message_key", "membership.expired_device_limit").toString());
+        c.status = 403;
+        ApiClient.ApiException error = assertThrows(ApiClient.ApiException.class,
+                () -> h.client.login("https://unit.invalid", "account", "password"));
+        assertEquals(2053, error.code);
+        assertEquals(reason, error.getMessage());
+        assertFalse(error.isCredentialError());
+        assertNull(h.store.load());
+        assertTrue(c.disconnected);
+        assertTrue(new ApiClient.ApiException(401, 1001, "bad credentials", "").isCredentialError());
+        assertFalse(new ApiClient.ApiException(403, 2051, "device limit", "").isCredentialError());
+    }
+
     @Test public void listDevicesSkipsNonObjectsAndParsesLegacyAndExplicitAccess() throws Exception {
         Harness h=new Harness();h.login();
         JSONObject legacy=new JSONObject().put("device_id",42).put("device_name","legacy").put("service_port",3390);

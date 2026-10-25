@@ -2006,10 +2006,9 @@ public final class MainActivity extends Activity {
 
     /** 把异常归类为网络/凭证/其它，用于决定文案与是否高亮字段。 */
     private static int classifyError(Exception e) {
-        // ApiClient.ApiException 携带 httpStatus：401/403 视为凭证问题。
+        // 会员到期/设备超限也会返回 403，必须按业务码区分凭证错误。
         if (e instanceof ApiClient.ApiException) {
-            int http = ((ApiClient.ApiException) e).httpStatus;
-            if (http == 401 || http == 403) return ERR_CREDENTIALS;
+            if (((ApiClient.ApiException) e).isCredentialError()) return ERR_CREDENTIALS;
             return ERR_OTHER;
         }
         // IOException 视为网络/IO（含 HttpURLConnection/Java-WebSocket 连接失败、超时）。
