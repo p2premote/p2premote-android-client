@@ -177,6 +177,9 @@ public class ApiClientFlowTest {
         for(boolean empty:new boolean[]{false,true}) {
             Connection c=h.data(new JSONObject());
             h.client.reportP2PEnd(opened,target("peer","win10"),false,empty?null:"hard",empty?"":"symm",empty?null:"udp4",empty?null:"udp4",empty?null:"udp4",2,empty?null:ErrorCodes.TraversalPunchTimeout,empty?null:"timeout");
+            assertEquals("android",c.body().getString("client_type"));
+            assertEquals(BuildConfig.VERSION_NAME,c.body().getString("client_version"));
+            assertEquals(DeviceIdentity.systemVersion(),c.body().getString("client_os"));
             assertEquals(empty?"unknown":"hard",c.body().getString("source_nat_type"));assertEquals(empty?"unknown":"symm",c.body().getString("target_nat_type"));
             assertEquals(empty?"":"timeout",c.body().getString("error_message"));assertFalse(c.body().has("error_msg"));
         }

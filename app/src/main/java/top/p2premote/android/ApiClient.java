@@ -205,6 +205,9 @@ final class ApiClient {
         Session session = sessionStore.require();
         JSONObject req = new JSONObject();
         req.put("connection_id", opened.connectionId);
+        req.put("client_type", "android");
+        req.put("client_version", BuildConfig.VERSION_NAME);
+        req.put("client_os", DeviceIdentity.systemVersion());
         req.put("log_id", opened.logId);
         req.put("success", success);
         req.put("source_device_id", session.deviceId);
