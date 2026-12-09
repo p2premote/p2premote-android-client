@@ -14,7 +14,6 @@ import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Handler;
-import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
@@ -31,6 +30,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.CountDownLatch;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -58,9 +58,12 @@ import top.p2premote.android.PunchNative.TunnelResult;
  *
  * WS 信令通过 WsConnection 单例收发（与 PresenceService 共享同一连接）。
  *
- * fd 所有权约定：wgStart 成功后立即 detachFd()，TUN fd 由 native
- * (wireguard-go androidTun.os.File) 全权管理，WgStop 时统一关闭；
- * 仅 wgStart 之前失败时才由 cleanupNative 关闭 tunFd，杜绝 double-close。
+ * TUN fd 所有权契约（对齐 libwgmobile WgStartWithBorrowedTunFd 的 fd 复制
+ * 实现，评审 C3 + round 2）：Java 侧把原 fd 生命周期收敛在建链流程的局部
+ * PFD 上，TunFdHandoff 保证 wgStart 调用结束后（无论成功、失败还是抛异常）
+ * 恰一次关闭；Go 侧在 WgStartWithBorrowedTunFd 内部复制该 fd，并独占副本
+ * 的全部路径关闭责任（内部失败立即关副本，成功时 WgStop 关副本）。
+ * 双方各自只关闭自己拥有的 fd，杜绝 double-close 与泄漏。
  */
 public final class WgvpnService extends VpnService {
     private final DiscoveryMulticastLease upnpDiscovery = new DiscoveryMulticastLease(
@@ -139,10 +142,6 @@ public final class WgvpnService extends VpnService {
     private static final int PEER_READY_TIMEOUT_SEC = 30;
     /** CONNECTED 后流量统计轮询间隔。WG rekey 会清零计数器，轮询需检测 wrap。 */
     private static final long TRAFFIC_POLL_INTERVAL_MS = 2000L;
-    /** 隧道健康检查 TCP 端口（对齐桌面端 health.rs HEALTH_PORT=48082）。
-     *  主动端（本机）作为 client 连接被动端「peer_virtual_ip:48082」建立健康长连接，
-     *  对齐桌面 p2p.rs 的 active_health_session：connect→Hello→HelloAck→Ping/Pong。 */
-    private static final int HEALTH_PORT = 48082;
     /**
      * 隧道控制协议版本。报 v3（本端消息集的基线版本）：v3→v5 仅 Hello
      * 的 session_secret 增删，本端从未携带该字段，消息结构与 v5 互通。
@@ -186,14 +185,19 @@ public final class WgvpnService extends VpnService {
     private ApiClient apiClient;
     private SessionStore sessionStore;
 
-    // 当前隧道状态
-    private volatile String activeState = TunnelState.IDLE;
-    private volatile String activeMessage = "";
+    // 当前隧道状态（评审 round 7 阻塞 2：唯一当前状态快照收敛到 TunnelStateCommit
+    // 协调器——activeState/activeMessage 可变字段移除，状态读取一律经
+    // currentState()/currentCommit()，杜绝锁外覆写与混读）。
     private volatile boolean tcpRetryRecommended;
     private volatile boolean symmetricNatHelpRecommended;
     private volatile String selectedNetwork = "";
     private volatile String myVirtualIp = "";
     private volatile String peerVirtualIp = "";
+    /** 对端协商下发的健康端口（C2）：桌面端当前下发 41119；旧版本未下发该字段
+     *  或下发非法值时回退 {@link HealthPortNegotiation#LEGACY_HEALTH_PORT}(48082)。
+     *  主动端作为 client 连接被动端「peer_virtual_ip:此端口」建立健康长连接，
+     *  对齐桌面 p2p.rs 的 active_health_session：connect→Hello→HelloAck→Ping/Pong。 */
+    private volatile int peerHealthPort = HealthPortNegotiation.LEGACY_HEALTH_PORT;
     private volatile String exposedLan = "";
     /** 首次进入 CONNECTED 的时间戳（ms），断开后清零。对齐桌面 connected_at 语义。 */
     private volatile long connectedAtMs = 0;
@@ -208,26 +212,21 @@ public final class WgvpnService extends VpnService {
 
     // 隧道健康检查 client：主动端连接被动端 server，维持心跳让被动端 watchdog 不误判。
     // Android VpnService 入站 TCP 到不了本地 ServerSocket（已知限制），故主动端只能做 client。
-    private volatile boolean healthClientRunning = false;
-    /** 最近一次 health 握手失败的人读原因（协议版本不兼容等），供测速入口透传。 */
-    private volatile String healthFailReason = "";
-    private volatile java.net.Socket healthSocket = null;
-    /** TCP 已连接且 Hello/HelloAck 已成功；测速只能复用处于此状态的控制连接。 */
-    private volatile boolean healthHandshakeReady = false;
-    private Thread healthClientThread = null;
-    private volatile long lastHealthSuccessElapsedMs = 0;
-    /** 主动端用单调时钟最近一次测得的隧道 RTT；-1 表示尚无有效样本。 */
-    private volatile long tunnelLatencyMs = -1;
+    //
+    // 健康会话状态机（评审 round 3 阻塞 1）：会话快照、绑定线程、socket、握手标记、
+    // RTT、失败原因、测速待认领请求的全部读写收敛进 HealthSessionController 单一内部
+    // 锁，且所有状态写入带会话身份校验——旧代次线程（暂停恢复后的 RTT 重置、旧 Pong
+    // 更新、旧 watchdog 超时停机）醒来后发现会话已被替换，状态写入全部被拒绝，绝不
+    // 污染新会话状态。时钟注入 SystemClock::elapsedRealtime（单调时钟，不受系统时间
+    // 校准影响）。
+    private final HealthSessionController healthController =
+            new HealthSessionController(SystemClock::elapsedRealtime);
     /**
      * Foreground Service 只降低被杀概率，并不保证 Doze 时 CPU 继续调度。
      * 隧道存在时持有 partial wakelock，保证 WG keepalive 与健康心跳能实际运行。
      */
     private PowerManager.WakeLock tunnelWakeLock;
     private boolean tunnelWakeLockTimed = false;
-    /** 测速复用健康控制连接，避免额外连接断开影响被动端健康会话生命周期。 */
-    private final Object speedTestLock = new Object();
-    private volatile SpeedTestRequest pendingSpeedTest = null;
-    private volatile boolean speedTestRunning = false;
 
     // 底层网络变化与自动恢复状态。NetworkRecoveryPolicy 自身同步，可跨 callback/executor 使用。
     private final Handler networkHandler = new Handler(Looper.getMainLooper());
@@ -244,8 +243,13 @@ public final class WgvpnService extends VpnService {
     private volatile TraversalClient activeTraversal;
     /** 覆盖 ACTION_START 入队到 PREPARING 状态发布之间的窄窗口，避免重复启动排入第二个任务。 */
     private final AtomicBoolean manualStartQueued = new AtomicBoolean(false);
-    /** 健康线程、系统回调和 UI 可能同时请求停止；只允许一个清理任务进入 native 串行队列。 */
-    private final AtomicBoolean stopQueued = new AtomicBoolean(false);
+    private volatile StopClaimGate.Owner activeAttempt = new StopClaimGate.Owner(0, Long.MIN_VALUE);
+    // Android 的 stopSelfResult 接受最新投递的 startId，包括 QUERY 等非建链请求。
+    private int latestDeliveredStartId;
+    private volatile StopClaimGate.Owner pendingStopIntent;
+    private final StopClaimGate stopClaimGate = new StopClaimGate(networkRecovery, executor);
+    /** 状态提交顺序协调器（评审 round 6 阻塞 2 / round 7 阻塞 1、2、3）：协调监视器即 networkRecovery 本身——代次推进/同步取消失效/成功提交共用同一短串行点；唯一当前状态快照 + 不可变派发快照 + 通知动作随提交条目。 */
+    private final TunnelStateCommit tunnelStateCommit = new TunnelStateCommit(networkRecovery);
     private volatile long recoveryTargetDeviceId = 0;
     private volatile String recoveryTargetDeviceUuid = "";
     private volatile String recoveryTargetDeviceName = "";
@@ -281,10 +285,9 @@ public final class WgvpnService extends VpnService {
     private volatile String goncHandleId = "";
     private volatile String peerPubkeyHex = "";
     private volatile boolean wgRunning = false;
-    // tunFd 仅在 wgStart 之前短暂持有：wgStart 成功后调用 detachFd() 把 fd 所有权
-    // 转移给 native（wireguard-go 的 androidTun.os.File），由 WgStop 统一关闭，
-    // 避免同一 fd 被 ParcelFileDescriptor 和 os.File 双重关闭。
-    private volatile ParcelFileDescriptor tunFd = null;
+    // TUN fd 不再有服务级字段（评审 round 2 建议 7）：原 fd 生命周期收敛在
+    // 建链流程的局部 PFD 上（TunFdHandoff 保证 wgStart 调用结束后恰一次关闭）；
+    // 副本归 Go（WgStartWithBorrowedTunFd 内部 dup，WgStop 关闭副本）。
 
     @Override
     public void onCreate() {
@@ -312,31 +315,27 @@ public final class WgvpnService extends VpnService {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        latestDeliveredStartId = startId;
         if (intent == null) {
             return START_NOT_STICKY;
         }
         String action = intent.getAction();
         if (ACTION_STOP.equals(action)) {
-            manualStopRequested = true;
-            cancelNetworkRecovery();
             enqueueStopTunnel("用户已断开隧道");
             return START_NOT_STICKY;
         }
         if (ACTION_QUERY.equals(action)) {
-            // Activity 配置变更重建后查询当前状态：直接回放一次最新状态广播。
             emitStatusOnly();
-            // startService 查询会把原本未运行的 Service 置为 started。若没有隧道任务，
-            // 必须结束这次启动，否则网络 callback 与 executor 会常驻到进程被杀。
-            stopIfNoTunnelWork(startId);
+            stopIfNoTunnelWork();
             return START_NOT_STICKY;
         }
         if (ACTION_TEST_SPEED.equals(action)) {
             startSpeedTest();
-            stopIfNoTunnelWork(startId);
+            stopIfNoTunnelWork();
             return START_NOT_STICKY;
         }
         if (ACTION_START.equals(action)) {
-            if (TunnelState.isActive(activeState) || automaticRecoveryInProgress
+            if (TunnelState.isActive(currentState()) || automaticRecoveryInProgress
                     || !manualStartQueued.compareAndSet(false, true)) {
                 // startService 可能因双击、Activity 重建或重试被重复调用。已有隧道时只回放状态，
                 // 绝不能让第二个任务进入后把第一个活动隧道标成 FAILED 并 stopSelf。
@@ -346,60 +345,102 @@ public final class WgvpnService extends VpnService {
             long deviceId = intent.getLongExtra(EXTRA_DEVICE_ID, 0);
             String deviceUuid = intent.getStringExtra(EXTRA_DEVICE_UUID);
             String deviceName = intent.getStringExtra(EXTRA_DEVICE_NAME);
-            manualStopRequested = false;
-            recoveryTargetDeviceId = deviceId;
-            recoveryTargetDeviceUuid = deviceUuid == null ? "" : deviceUuid;
-            recoveryTargetDeviceName = deviceName == null ? "" : deviceName;
+            TunnelStateCommit.Commit preparing;
+            synchronized (networkRecovery) {
+                if (healthController.isDestroyed()) {
+                    manualStartQueued.set(false);
+                    return START_NOT_STICKY;
+                }
+                long generation = networkRecovery.generation();
+                activeAttempt = new StopClaimGate.Owner(startId, generation);
+                manualStopRequested = false;
+                pendingStopIntent = null;
+                recoveryTargetDeviceId = deviceId;
+                recoveryTargetDeviceUuid = deviceUuid == null ? "" : deviceUuid;
+                recoveryTargetDeviceName = deviceName == null ? "" : deviceName;
+                healthController.beginTunnelAttempt(generation);
+                preparing = tunnelStateCommit.openNewAttempt(generation, TunnelState.PREPARING,
+                        "正在准备连接", "", "", "",
+                        currentBroadcastPayload(), TunnelStateCommit.NotificationAction.UPDATE);
+                startTunnel(deviceId, deviceUuid, deviceName, false, activeAttempt);
+            }
+            // 旧终态先派发，新尝试的后续状态在前台启动后派发。
+            drainStateCommits(preparing);
             startForeground(NOTIFICATION_ID, notification("正在连接对方电脑", deviceName));
-            startTunnel(deviceId, deviceUuid, deviceName);
             return START_STICKY;
         }
         return START_NOT_STICKY;
     }
 
-    private void stopIfNoTunnelWork(int startId) {
-        // ACTION_START 将 native 工作排入 executor 后，状态仍可能短暂保持 IDLE。
-        // VPN 授权返回触发的 Activity.onResume 会紧接着发送 ACTION_QUERY；此时若仅
-        // 检查 activeState，会误停掉已有手动启动任务，并使其随后因 generation 失效。
-        if (TunnelState.isTerminal(activeState) && !automaticRecoveryInProgress
+    private void stopIfNoTunnelWork() {
+        if (TunnelState.isTerminal(currentState()) && !automaticRecoveryInProgress
                 && !manualStartQueued.get()) {
-            stopSelfResult(startId);
+            StopClaimGate.Owner pending = pendingStopIntent;
+            stopServiceOnMain(pending == null ? activeAttempt : pending);
         }
     }
 
-    @Override
-    public IBinder onBind(Intent intent) {
-        return null;
-    }
+    // 不覆盖 onBind（评审 round 2 阻塞 2）：VpnService 依赖 onBind 返回
+    // SERVICE_INTERFACE 的 binder，系统据此回调 onRevoke() 触发串行停机与
+    // 副本关闭；恒返回 null 会阻断该路径。基类实现已覆盖此职责，保持原样。
 
     @Override
     public void onDestroy() {
-        cancelNetworkRecovery();
+        // 评审 round 4 阻塞 3 / round 8 阻塞 1：服务实例正在销毁——markDestroyed +
+        // 手动停止标志 + 代次取消收进同一 synchronized(networkRecovery) 临界区
+        // （与 commitConnected 共用监视器），永久拒绝健康会话安装，旧建链线程迟到
+        // 的 install(session) 在锁内被拒绝，绝不占用槽位。
+        destroyNetworkRecovery();
+        pendingStopIntent = null;
         unregisterUnderlyingNetworkCallback();
         // onDestroy 可能在三种情况下触发：
-        //  (a) startTunnel 的 catch 块主动 stopSelf() —— 此时 activeState 已是 FAILED，
-        //      cleanupNative/emit/stopForeground 都已在 catch 中完成。这里若再 stopTunnel，
-        //      会 emit(STOPPED) 把 FAILED 通知覆盖成「服务已停止」，用户永远看不到真实失败原因。
+        //  (a) startTunnel 的 catch 块主动 stopSelf() —— 此时唯一当前状态快照已是
+        //      FAILED，cleanupNative/emit/前台通知动作都已在 catch 路径完成。这里若再
+        //      stopTunnel，会 emit(STOPPED) 把 FAILED 通知覆盖成「服务已停止」，用户
+        //      永远看不到真实失败原因。
         //  (b) ACTION_STOP / onRevoke 主动 stopSelf() —— 此时已是 STOPPED，再 stopTunnel 是冗余。
         //  (c) CONNECTED 等活跃态时被系统强杀 —— 此时 native 资源仍需清理，且应回到 STOPPED。
         // 因此：仅在隧道仍活跃时才完整 stopTunnel；已是终态(FAILED/STOPPED/IDLE/ABORTED)则只清 native，
         // 不再 emit，避免覆盖 catch 已设置的真实失败状态。
-        boolean alreadyTerminal = TunnelState.isTerminal(activeState);
-        Log.i(TAG, "onDestroy: activeState=" + activeState
+        boolean alreadyTerminal = TunnelState.isTerminal(currentState());
+        Log.i(TAG, "onDestroy: state=" + currentState()
                 + (alreadyTerminal ? " (terminal, cleanup native only)" : " (active, full stopTunnel)"));
+        // 评审 round 8 阻塞 2b：取消端串行清理负责摘除旧建链线程可能已取得的轮询与
+        // 唤醒锁——stopTrafficPolling 停轮询、releaseTunnelWakeLock 释放唤醒锁（与下方
+        // executor 清理任务的 cleanupNative 释放互为幂等双保险；旧建链线程的副作用启动
+        // 受 isCurrentCommit/代次门控，此处摘除兜住「检查后才取消」的窗口）。
         stopTrafficPolling();
+        releaseTunnelWakeLock();
         stopHealthClient();
         if (!alreadyTerminal) {
             connectedAtMs = 0;
             resetTunnelCounters();
-            emit(TunnelState.STOPPED, "服务已停止", "", "", "");
-            stopForeground(true);
+            // 评审 round 7 阻塞 3：STOPPED 提交自带 DISMISS_FOREGROUND 动作——前景
+            // 撤销与广播在下方主线程同步 drain 中完成（onDestroy 运行在主线程），
+            // 退出前保证派发完毕。
+            emit(TunnelState.STOPPED, "服务已停止", "", "", "",
+                    TunnelStateCommit.NotificationAction.DISMISS_FOREGROUND);
         }
+        // 评审 round 7 阻塞 3：onDestroy 运行在主线程——同步执行一次有序派发：所有
+        // 已提交状态（含 STOPPED 的前景撤销与广播）按提交顺序在退出前派发完毕；
+        // 其后 executor 排队清理任务的迟到提交由 Handler 异步 drain 派发（进程级
+        // Looper，依然可靠）。
+        drainStateCommits();
         // gomobile / WireGuard 的创建与销毁必须在同一个串行 executor 上发生。
         // 系统可能在 native 调用尚未返回时销毁 Service；将最终清理排到队尾可避免
         // wgStart/stopUdpTunnel/wgStop 并发访问 native 全局状态。shutdown() 会执行完队列。
         try {
             executor.execute(() -> {
+                // 评审 round 4 阻塞 3：执行点摘除——原子移除残留的健康会话
+                // （onDestroy 同步 stopHealthClient 与本任务执行之间，旧建链线程
+                // 可能又尝试过安装；markDestroyed 已在锁级拒绝，此为双保险）。
+                // 评审 round 9 阻塞 2：本串行清理任务排在旧建链任务之后——旧建链线程
+                // 若已通过副作用检查并在 onDestroy 同步 stopTrafficPolling() 之后迟到
+                // 调 startTrafficPolling()（置回 trafficPolling=true 并投递延时采样），
+                // 此处再次同步停轮询（清标志 + removeCallbacks 移除迟到采样回调），
+                // 确保轮询最终被清除、清理与启动收口于同一 native 串行队列。
+                stopTrafficPolling();
+                stopHealthClient();
                 cleanupNative();
                 try { PunchNative.nativeSetProtectCallback(null); }
                 finally { upnpDiscovery.close(); }
@@ -416,11 +457,7 @@ public final class WgvpnService extends VpnService {
 
     @Override
     public void onRevoke() {
-        // 用户在系统设置中撤销了 VPN 权限
-        manualStopRequested = true;
-        cancelNetworkRecovery();
         enqueueStopTunnel("VPN 权限已被撤销");
-        super.onRevoke();
     }
 
     /** 监听所有非 VPN 底层网络，避免 VpnService 建立后应用默认网络变成 VPN 而遮蔽物理网络回调。 */
@@ -589,7 +626,7 @@ public final class WgvpnService extends VpnService {
     }
 
     private void handleNetworkObservation(String fingerprint, boolean usable, String reason) {
-        boolean active = TunnelState.isActive(activeState) || automaticRecoveryInProgress;
+        boolean active = TunnelState.isActive(currentState()) || automaticRecoveryInProgress;
         NetworkRecoveryPolicy.Observation observation = networkRecovery.observe(
                 fingerprint, usable, active, SystemClock.elapsedRealtime());
         Log.i(TAG, "underlying network " + reason + ": fingerprint=" + fingerprint
@@ -611,40 +648,79 @@ public final class WgvpnService extends VpnService {
     }
 
     private void scheduleCapabilityLossGrace(String reason) {
-        cancelCapabilityLossGrace();
-        pendingCapabilityLossRunnable = () -> {
-            boolean active = TunnelState.isActive(activeState) || automaticRecoveryInProgress;
-            NetworkRecoveryPolicy.Observation confirmed = networkRecovery.confirmUnusable(
-                    active, SystemClock.elapsedRealtime());
-            if (confirmed == NetworkRecoveryPolicy.Observation.RECOVERY_REQUIRED
-                    && !manualStopRequested) {
-                beginNetworkRecovery(reason + "_grace_expired");
+        synchronized (networkRecovery) {
+            if (manualStopRequested) {
+                return;
             }
-        };
-        networkHandler.postDelayed(
-                pendingCapabilityLossRunnable, NETWORK_CAPABILITY_LOSS_GRACE_MS);
+            cancelCapabilityLossGrace();
+            pendingCapabilityLossRunnable = () -> {
+                boolean active = TunnelState.isActive(currentState()) || automaticRecoveryInProgress;
+                NetworkRecoveryPolicy.Observation confirmed = networkRecovery.confirmUnusable(
+                        active, SystemClock.elapsedRealtime());
+                if (confirmed == NetworkRecoveryPolicy.Observation.RECOVERY_REQUIRED
+                        && !manualStopRequested) {
+                    beginNetworkRecovery(reason + "_grace_expired");
+                }
+            };
+            networkHandler.postDelayed(
+                    pendingCapabilityLossRunnable, NETWORK_CAPABILITY_LOSS_GRACE_MS);
+        }
         Log.i(TAG, "underlying network capability loss grace started: reason=" + reason);
     }
 
     private void cancelCapabilityLossGrace() {
-        if (pendingCapabilityLossRunnable != null) {
-            networkHandler.removeCallbacks(pendingCapabilityLossRunnable);
-            pendingCapabilityLossRunnable = null;
+        synchronized (networkRecovery) {
+            if (pendingCapabilityLossRunnable != null) {
+                networkHandler.removeCallbacks(pendingCapabilityLossRunnable);
+                pendingCapabilityLossRunnable = null;
+            }
         }
     }
 
     /** 网络变化后旧 NAT 映射不可再信任：立即降级并串行清理，稳定后重新完整打洞。 */
     private void beginNetworkRecovery(String reason) {
-        long generation = networkRecovery.generation();
-        automaticRecoveryInProgress = true;
+        long generation;
+        boolean recoveryStarted;
+        // 评审 round 10 阻塞 3a / round 11 细节 3：恢复前置资格核对 + 提交 DEGRADED +
+        // 标记恢复状态/解除当前连接武装在同一 synchronized(networkRecovery) 临界区内原子
+        // 完成。DEGRADED 经 emitGuarded/commitForAttempt 核对「唯一快照未处终态 && 实时
+        // 代次 == generation && !manualStopRequested && !destroyed」；onRevoke/onDestroy
+        // 已并行取消并登记 STOPPED、或手动停止/销毁/终态已提交时拒绝——立即返回放弃：
+        // 不标记恢复状态、不解除武装、不排清理、不注册网络回调（绝不在 STOPPED 后覆盖为
+        // DEGRADED/UPDATE，绝不对已取消/销毁的实例排恢复清理）——提交被拒路径真正零状态
+        // 变更。markCancelled 移到 DEGRADED 提交成功之后（仅提交成功才解除当前连接武装）。
+        synchronized (networkRecovery) {
+            generation = networkRecovery.generation();
+            recoveryStarted = emitGuarded(generation,
+                    () -> !manualStopRequested && !healthController.isDestroyed(),
+                    TunnelState.DEGRADED, "网络已变化，正在等待网络稳定", "", "", "",
+                    TunnelStateCommit.NotificationAction.UPDATE);
+            if (recoveryStarted) {
+                healthController.markCancelled();
+                automaticRecoveryInProgress = true;
+                connectedAtMs = 0;
+            }
+        }
+        if (!recoveryStarted) {
+            Log.i(TAG, "network recovery abandoned (manual stop / destroyed / terminal / generation advanced): "
+                    + reason);
+            return;
+        }
         interruptTunnelWorker();
         stopTrafficPolling();
+        // 评审 round 5 清理项 3：待认领测速请求已由下方 stopHealthClient 的
+        // beginStop 在同一锁内原子捕获并取消（StopTargets 携带），无需单独取走。
         stopHealthClient();
-        failPendingSpeedTest("网络已变化，测速已取消");
-        connectedAtMs = 0;
-        emit(TunnelState.DEGRADED, "网络已变化，正在等待网络稳定", "", "", "");
 
         executor.execute(() -> {
+            // 评审 round 4 阻塞 3：执行点摘除——原子移除本次恢复所属的健康会话
+            // （含本方法进入后旧建链线程的迟到安装），确保后续新连接尝试的
+            // install 不会因槽位被占而失败。
+            // 评审 round 9 阻塞 2：本串行清理任务排在旧建链任务之后——旧建链线程若
+            // 已迟到调 startTrafficPolling()，此处再次同步停轮询（清标志 + 移除迟到
+            // 采样回调），确保恢复清理收口轮询。
+            stopTrafficPolling();
+            stopHealthClient();
             cleanupNative();
             resetTunnelCounters();
             if (networkRecovery.isCurrent(generation) && !manualStopRequested) {
@@ -657,81 +733,136 @@ public final class WgvpnService extends VpnService {
     }
 
     private void scheduleStableNetworkRecovery(long generation) {
-        if (pendingRecoveryRunnable != null) {
-            networkHandler.removeCallbacks(pendingRecoveryRunnable);
-        }
-        pendingRecoveryRunnable = () -> {
+        synchronized (networkRecovery) {
             if (manualStopRequested || !networkRecovery.isCurrent(generation)) {
                 return;
             }
-            long now = SystemClock.elapsedRealtime();
-            if (!networkRecovery.canStart(generation, now)) {
-                if (!networkRecovery.usable()) {
-                    emit(TunnelState.DEGRADED, "等待可用网络", "", "", "");
-                }
-                return;
+            if (pendingRecoveryRunnable != null) {
+                networkHandler.removeCallbacks(pendingRecoveryRunnable);
             }
-            enqueueAutomaticRecovery(generation);
-        };
-        networkHandler.postDelayed(pendingRecoveryRunnable, NETWORK_STABLE_WINDOW_MS);
+            pendingRecoveryRunnable = () -> {
+                if (manualStopRequested || !networkRecovery.isCurrent(generation)) {
+                    return;
+                }
+                long now = SystemClock.elapsedRealtime();
+                if (!networkRecovery.canStart(generation, now)) {
+                    if (!networkRecovery.usable()) {
+                        // 评审 round 9 阻塞 3a：恢复等待 DEGRADED 受守卫提交。
+                        emitGuarded(generation,
+                                () -> !manualStopRequested && !healthController.isDestroyed(),
+                                TunnelState.DEGRADED, "等待可用网络", "", "", "",
+                                TunnelStateCommit.NotificationAction.UPDATE);
+                    }
+                    return;
+                }
+                enqueueAutomaticRecovery(generation);
+            };
+            networkHandler.postDelayed(pendingRecoveryRunnable, NETWORK_STABLE_WINDOW_MS);
+        }
     }
 
     private void enqueueAutomaticRecovery(long generation) {
-        if (recoveryTargetDeviceId <= 0 || manualStopRequested
-                || !networkRecovery.isCurrent(generation)) {
-            return;
+        synchronized (networkRecovery) {
+            if (recoveryTargetDeviceId <= 0 || manualStopRequested
+                    || !networkRecovery.isCurrent(generation)) {
+                return;
+            }
+            int attempt = networkRecovery.nextAttempt(generation);
+            if (attempt <= 0 || !emitGuarded(generation,
+                    () -> !manualStopRequested && !healthController.isDestroyed(),
+                    TunnelState.DEGRADED,
+                    "网络已稳定，正在重新建立隧道（" + attempt + "/"
+                            + NETWORK_RECOVERY_MAX_ATTEMPTS + "）", "", "", "",
+                    TunnelStateCommit.NotificationAction.UPDATE)) {
+                return;
+            }
+            if (activeAttempt.generation != generation) {
+                activeAttempt = new StopClaimGate.Owner(activeAttempt.startId, generation);
+            }
+            healthController.beginTunnelAttempt(generation);
+            startTunnel(recoveryTargetDeviceId, recoveryTargetDeviceUuid,
+                    recoveryTargetDeviceName, true, activeAttempt);
         }
-        int attempt = networkRecovery.nextAttempt(generation);
-        if (attempt <= 0) {
-            return;
-        }
-        emit(TunnelState.DEGRADED,
-                "网络已稳定，正在重新建立隧道（" + attempt + "/"
-                        + NETWORK_RECOVERY_MAX_ATTEMPTS + "）", "", "", "");
-        startTunnel(recoveryTargetDeviceId, recoveryTargetDeviceUuid,
-                recoveryTargetDeviceName, true, generation);
     }
 
-    private void handleAutomaticRecoveryFailure(long generation, Exception error) {
+    private void handleAutomaticRecoveryFailure(StopClaimGate.Owner owner, Exception error) {
+        long generation = owner.generation;
         if (!networkRecovery.isCurrent(generation) || manualStopRequested) {
             return;
         }
         int completedAttempt = networkRecovery.currentAttempt(generation);
         if (completedAttempt >= NETWORK_RECOVERY_MAX_ATTEMPTS) {
-            automaticRecoveryInProgress = false;
-            networkRecovery.cancel();
-            emit(TunnelState.FAILED, "网络恢复失败：" + safeErrorMessage(error), "", "", "");
-            stopForeground(false);
-            stopSelf();
+            // 评审 round 10 阻塞 3b：恢复耗尽原子认领——在同一短的 synchronized(networkRecovery)
+            // 临界区内复核「实时恢复代次匹配 + !manualStopRequested && !destroyed + 唯一
+            // 快照未处终态 + 重试次数已耗尽」，原子执行 markCancelledForAttempt(本恢复代次)
+            // + networkRecovery.cancel() + 登记本尝试 FAILED/NOTIFY_AND_DETACH 终态；若抢先
+            // 被取消/销毁（代次推进/终态已提交/手动停止/销毁）则放弃（exhaustionClaimed=false，
+            // 不登记终态、不停止服务）。停止/广播/清理在锁外。
+            boolean exhaustionClaimed;
+            synchronized (networkRecovery) {
+                TunnelStateCommit.Commit current = tunnelStateCommit.currentCommit();
+                exhaustionClaimed = networkRecovery.isCurrent(generation)
+                        && !manualStopRequested
+                        && !healthController.isDestroyed()
+                        && (current == null || !current.terminal)
+                        && networkRecovery.currentAttempt(generation) >= NETWORK_RECOVERY_MAX_ATTEMPTS;
+                if (exhaustionClaimed) {
+                    healthController.markCancelledForAttempt(generation);
+                    automaticRecoveryInProgress = false;
+                    networkRecovery.cancel();
+                    // FAILED 提交自带 NOTIFY_AND_DETACH 动作——主线程有序 drain 更新通知
+                    // 内容并退下前台（通知保留，用户看到真实失败原因）；native/回调线程
+                    // 不再直接调用 stopForeground。恢复耗尽的 teardown 终态作为本恢复
+                    // 所有者的结果提交（认领已在锁内核对全部资格）。
+                    emit(TunnelState.FAILED, "网络恢复失败：" + safeErrorMessage(error), "", "", "",
+                            TunnelStateCommit.NotificationAction.NOTIFY_AND_DETACH);
+                }
+            }
+            if (exhaustionClaimed) {
+                stopServiceForAttempt(owner);
+            }
             return;
         }
         long delay = NETWORK_RECOVERY_BACKOFF_MS[Math.min(
                 Math.max(0, completedAttempt - 1), NETWORK_RECOVERY_BACKOFF_MS.length - 1)];
         acquireTunnelWakeLock(120_000L);
-        emit(TunnelState.DEGRADED,
-                "隧道恢复失败，" + (delay / 1000) + " 秒后重试", "", "", "");
-        if (pendingRecoveryRunnable != null) {
-            networkHandler.removeCallbacks(pendingRecoveryRunnable);
-        }
-        pendingRecoveryRunnable = () -> {
-            if (networkRecovery.isCurrent(generation) && networkRecovery.usable()
-                    && !manualStopRequested) {
-                enqueueAutomaticRecovery(generation);
+        synchronized (networkRecovery) {
+            if (!emitGuarded(generation,
+                    () -> !manualStopRequested && !healthController.isDestroyed(),
+                    TunnelState.DEGRADED,
+                    "隧道恢复失败，" + (delay / 1000) + " 秒后重试", "", "", "",
+                    TunnelStateCommit.NotificationAction.UPDATE)) {
+                return;
             }
-        };
-        networkHandler.postDelayed(pendingRecoveryRunnable, delay);
+            if (pendingRecoveryRunnable != null) {
+                networkHandler.removeCallbacks(pendingRecoveryRunnable);
+            }
+            pendingRecoveryRunnable = () -> {
+                if (networkRecovery.usable()) {
+                    enqueueAutomaticRecovery(generation);
+                }
+            };
+            networkHandler.postDelayed(pendingRecoveryRunnable, delay);
+        }
     }
 
-    private void cancelNetworkRecovery() {
+    private void cancelRecoveryLocked() {
         manualStopRequested = true;
         automaticRecoveryInProgress = false;
         networkRecovery.cancel();
-        interruptTunnelWorker();
         cancelCapabilityLossGrace();
         if (pendingRecoveryRunnable != null) {
             networkHandler.removeCallbacks(pendingRecoveryRunnable);
             pendingRecoveryRunnable = null;
         }
+    }
+
+    private void destroyNetworkRecovery() {
+        synchronized (networkRecovery) {
+            healthController.markDestroyed();
+            cancelRecoveryLocked();
+        }
+        interruptTunnelWorker();
     }
 
     private static String safeErrorMessage(Exception error) {
@@ -754,21 +885,17 @@ public final class WgvpnService extends VpnService {
         cumulativeTx = 0;
         lastSampleRx = 0;
         lastSampleTx = 0;
-        tunnelLatencyMs = -1;
+        healthController.resetLatency();
     }
 
-    /**
-     * 启动完整 wgvpn active 流程。
-     */
-    private void startTunnel(long targetDeviceId, String targetDeviceUuid, String targetName) {
-        startTunnel(targetDeviceId, targetDeviceUuid, targetName,
-                false, networkRecovery.generation());
-    }
-
+    /** 调用方在 networkRecovery 锁内绑定并武装尝试，再提交建链任务。 */
     private void startTunnel(long targetDeviceId, String targetDeviceUuid, String targetName,
-                             boolean automaticRecovery, long expectedGeneration) {
+                             boolean automaticRecovery, StopClaimGate.Owner owner) {
+        long expectedGeneration = owner.generation;
         executor.execute(() -> {
-            tunnelWorkerThread = Thread.currentThread();
+            synchronized (networkRecovery) {
+                tunnelWorkerThread = Thread.currentThread();
+            }
             // 提到 try 外，供 catch 块失败上报使用（opened 在 p2p/open 成功后赋值）。
             ApiClient.OpenResult opened = null;
             WsConnection attemptWs = null;
@@ -789,15 +916,20 @@ public final class WgvpnService extends VpnService {
                 Session session = sessionStore.require();
                 long accountGeneration = sessionStore.accountGeneration();
 
-                // 单隧道约束：已有活动隧道则拒绝（isActive 不含 STOPPED）。
-                if (!automaticRecovery && TunnelState.isActive(activeState)) {
+                // 单隧道约束：已有「其他尝试」的活动隧道则拒绝（isActive 不含 STOPPED）。
+                // 评审 round 9 阻塞 3b：本尝试在 ACTION_START 打开的初始非终态（快照代次
+                // == expectedGeneration）不视为已存在的隧道——快速重启的新尝试不会被误拒；
+                // 代次不符的活动快照才属于其他尝试的既有隧道。
+                TunnelStateCommit.Commit currentCommit = tunnelStateCommit.currentCommit();
+                if (!automaticRecovery && TunnelState.isActive(currentState())
+                        && currentCommit != null && currentCommit.generation != expectedGeneration) {
                     emitStatusOnly();
                     return;
                 }
                 ensureStartGeneration(expectedGeneration);
 
                 // 生成/加载 WG 密钥对
-                emit(TunnelState.PREPARING, "正在准备密钥和打洞请求", "", "", "");
+                emitProgress(expectedGeneration, TunnelState.PREPARING, "正在准备密钥和打洞请求", "", "", "");
                 String privateKeyHex = session.wgPrivateKeyHex;
                 String publicKeyHex = session.wgPublicKeyHex;
                 if (privateKeyHex.isEmpty() || publicKeyHex.isEmpty()) {
@@ -809,7 +941,7 @@ public final class WgvpnService extends VpnService {
                 }
 
                 // 向服务端发起 p2p/open 鉴权（新协议，返回 connection_id/access_grant）
-                emit(TunnelState.PREPARING, "正在向服务端申请隧道", "", "", "");
+                emitProgress(expectedGeneration, TunnelState.PREPARING, "正在向服务端申请隧道", "", "", "");
                 String clientJobId = ApiClient.buildClientJobId(targetDeviceId);
                 opened = openP2PWithRetry(clientJobId, targetItem);
                 ensureStartGeneration(expectedGeneration);
@@ -830,7 +962,7 @@ public final class WgvpnService extends VpnService {
                 Log.i(TAG, "generated attempt_id=" + attemptId);
 
                 // 通过 WS 发 p2p_notify(attempt_start) 给被动端，等服务端 ack
-                emit(TunnelState.EXCHANGING, "正在通知对端准备隧道", "", "", "");
+                emitProgress(expectedGeneration, TunnelState.EXCHANGING, "正在通知对端准备隧道", "", "", "");
                 WsConnection ws = WsConnection.get(this);
                 attemptWs = ws;
                 traversal = new TraversalClient(ws, opened, targetDeviceId, attemptId,
@@ -911,7 +1043,7 @@ public final class WgvpnService extends VpnService {
                 Log.i(TAG, "p2p_notify acked, waiting attempt_ready");
 
                 // 等待被动端 attempt_ready（≤30 秒）
-                emit(TunnelState.EXCHANGING, "正在等待对端就绪", "", "", "");
+                emitProgress(expectedGeneration, TunnelState.EXCHANGING, "正在等待对端就绪", "", "", "");
                 if (!readyLatch.await(PEER_READY_TIMEOUT_SEC, TimeUnit.SECONDS)) {
                     ws.setPeerNotifyListener(null);
                     // 超时后通知被动端取消本次 attempt，避免被动端空等（对齐桌面 AttemptCancel）。
@@ -929,7 +1061,7 @@ public final class WgvpnService extends VpnService {
                 DiagLog.i(TAG, "attempt_ready rdp_port=" + readyRdpPort[0]);
 
                 // gonc Exchange（密钥 + 虚拟 IP 交换，用上面生成的 punch_token）
-                emit(TunnelState.EXCHANGING, "正在交换密钥和虚拟 IP", "", "", "");
+                emitProgress(expectedGeneration, TunnelState.EXCHANGING, "正在交换密钥和虚拟 IP", "", "", "");
                 // 构造 ExchangePayload JSON，必须包含桌面端 serde 反序列化要求的所有必需字段。
                 // 缺少这些字段会导致桌面端 ExchangePayload::parse 失败（attempt_failed）。
                 // 注意：pubkey 必须是 base64 编码（对齐桌面端），Android 的 WG 密钥是 hex，
@@ -982,12 +1114,27 @@ public final class WgvpnService extends VpnService {
                     }
                     exposedLan = sb.toString();
                 }
+                // C2：严格解析对端下发的 health_port（评审 round 2 建议 4：仅接受
+                // 整数类型，拒绝字符串/小数/布尔/对象等隐式强转；缺失或 0 为正常
+                // 兼容回退，非法值回退旧端口并记 warning——规则见 HealthPortNegotiation）。
+                Object rawHealthPort = recvPayload.opt("health_port");
+                HealthPortNegotiation.Resolution healthPortResolution = HealthPortNegotiation.resolve(rawHealthPort);
+                peerHealthPort = healthPortResolution.port;
+                if (healthPortResolution.invalidAdvertised) {
+                    // 评审 round 3 项 6：日志仅记录类型名与标量值（describeRaw），
+                    // 绝不展开大型 JSONObject/JSONArray 容器。
+                    Log.w(TAG, "health_port 对端下发非法值，回退旧端口: "
+                            + HealthPortNegotiation.describeRaw(rawHealthPort) + " using=" + peerHealthPort);
+                } else {
+                    Log.i(TAG, "health_port negotiation: "
+                            + HealthPortNegotiation.describeRaw(rawHealthPort) + " using=" + peerHealthPort);
+                }
                 Log.i(TAG, "exchange recv: myVirtualIp=" + assignedIp + " peerVirtualIp=" + peerIp
                         + " exposedLan=" + exposedLan);
                 DiagLog.i(TAG, "exchange recv myIp=" + assignedIp + " peerIp=" + peerIp + " exposedLan=" + exposedLan);
 
                 // gonc StartUdpTunnel
-                emit(TunnelState.PUNCHING, "正在进行 P2P 打洞", "", "", "");
+                emitProgress(expectedGeneration, TunnelState.PUNCHING, "正在进行 P2P 打洞", "", "", "");
                 JSONObject tunnelReq = new JSONObject();
                 tunnelReq.put("token", punchToken);
                 tunnelReq.put("role_hint", "active");
@@ -1023,7 +1170,7 @@ public final class WgvpnService extends VpnService {
                 DiagLog.i(TAG, "traversal selected=" + tunnelResult.getSelectedTraversal());
 
                 // VpnService establish TUN fd
-                emit(TunnelState.CONNECTING, "正在建立虚拟网卡", myVirtualIp, peerVirtualIp, exposedLan);
+                emitProgress(expectedGeneration, TunnelState.CONNECTING, "正在建立虚拟网卡", myVirtualIp, peerVirtualIp, exposedLan);
                 Builder builder = new Builder();
                 builder.setSession("p2pRemote");
                 builder.setMtu(WGVPN_MTU);
@@ -1062,20 +1209,30 @@ public final class WgvpnService extends VpnService {
                 Log.i(TAG, "addRoute 汇总: 对端虚拟IP/32 + LAN网段共 " + routeAddedCount + " 条 LAN 路由");
                 // 已知限制：未配置 addDnsServer()。RDP/VNC 按虚拟 IP 直连不受影响；
                 // 若后续要解析对端 LAN 内域名，需要额外注入 DNS。
-                tunFd = builder.establish();
-                if (tunFd == null) {
+                ParcelFileDescriptor establishedTun = builder.establish();
+                if (establishedTun == null) {
                     throw new AppException(ErrorCodes.WireguardConfigureBackendUnavailable, "VpnService 建立虚拟网卡失败");
                 }
 
                 // userspace WG Start + AddPeer
-                WgResult wgStart = Libwgmobile.wgStart(tunFd.getFd(), privateKeyHex, WG_LISTEN_PORT, WGVPN_MTU);
+                // TUN fd 所有权契约（评审 C3 + round 2 阻塞 1/建议 7，对齐
+                // libwgmobile WgStartWithBorrowedTunFd）：Go 侧复制原 fd 并独占
+                // 副本的全部路径关闭责任；Java 侧把原 fd 生命周期收敛到局部
+                // PFD——TunFdHandoff 保证 wgStart 调用结束后（成功、失败或抛
+                // 异常）恰一次关闭，不再以 wgRunning 状态反推 fd 归属。
+                // lambda 捕获要求有效 final：privateKeyHex 上方存在条件重赋值
+                // （会话密钥为空时生成密钥对），此处取 final 快照——建链到这里
+                // 私钥值已确定，其后不再变化。
+                final String wgPrivateKeyHex = privateKeyHex;
+                // 评审 round 3 项 4：fd 取值（getFd）也在受保护边界内——从取得 PFD
+                // 到尝试关闭原 fd 的作用域完全闭合，取值抛异常同样走恰一次关闭出口。
+                WgResult wgStart = TunFdHandoff.start(
+                        establishedTun::getFd,
+                        fd -> Libwgmobile.wgStartWithBorrowedTunFd(fd, wgPrivateKeyHex, WG_LISTEN_PORT, WGVPN_MTU),
+                        () -> closeOriginalTunFdQuietly(establishedTun));
                 if (!wgStart.getOK()) {
                     throw new AppException(ErrorCodes.WireguardConfigureFailed, "WireGuard 启动失败：" + wgStart.getError());
                 }
-                // wgStart 成功后 fd 所有权移交 native：detachFd 让 ParcelFileDescriptor 放弃
-                // 对该 fd 的关闭职责，由 WgStop -> androidTun.Close 统一关闭，杜绝 double-close。
-                // 失败路径仍由 cleanupNative 关闭 tunFd。
-                tunFd.detachFd();
                 wgRunning = true;
                 ensureStartGeneration(expectedGeneration);
 
@@ -1094,7 +1251,7 @@ public final class WgvpnService extends VpnService {
                 }
 
                 // 等 WG 握手（最多 15 秒）
-                emit(TunnelState.CONNECTING, "等待安全通道握手", myVirtualIp, peerVirtualIp, exposedLan);
+                emitProgress(expectedGeneration, TunnelState.CONNECTING, "等待安全通道握手", myVirtualIp, peerVirtualIp, exposedLan);
                 long deadline = System.currentTimeMillis() + WG_HANDSHAKE_TIMEOUT_SEC * 1000L;
                 boolean handshakeOk = false;
                 while (System.currentTimeMillis() < deadline) {
@@ -1113,7 +1270,7 @@ public final class WgvpnService extends VpnService {
                 // 被动端跨账号时，WG 已完成握手但 AllowedIPs 仍为空；等待明确允许后才
                 // 把主动端状态报告为 CONNECTED。审批等待不触碰数据包热路径。
                 if (approvalRequired.get()) {
-                    emit(TunnelState.WAITING_APPROVAL, "连接请求已发送，请等待对方同意", myVirtualIp, peerVirtualIp, exposedLan);
+                    emitProgress(expectedGeneration, TunnelState.WAITING_APPROVAL, "连接请求已发送，请等待对方同意", myVirtualIp, peerVirtualIp, exposedLan);
                     if (!approvalDecisionLatch.await(65, TimeUnit.SECONDS)) {
                         throw new AppException(ErrorCodes.ConnectionApprovalTimeout, "被动端审批超时");
                     }
@@ -1142,17 +1299,58 @@ public final class WgvpnService extends VpnService {
                     Log.w(TAG, "p2p/end 上报失败（不影响隧道）: " + reportError.getMessage());
                 }
 
-                // 推送成功状态
-                connectedAtMs = System.currentTimeMillis();
+                // 评审 round 3 阻塞 1 / round 5 阻塞 2 / round 6 阻塞 2 / round 7 阻塞 1、2 /
+                // round 8 阻塞 2：CONNECTED 成功提交——资格核对（手动停止标志/实时代次/
+                // 尝试武装状态，纯类 TunnelConnectEligibility 判定）与唯一当前状态快照更新 +
+                // 按提交序号入队有序派发 + 不可变派发快照捕获，全部在 policy 监视器
+                // （networkRecovery）**同一临界区**内原子完成。提交被拒（取消/销毁落地）→
+                // 抛 RecoverySupersededException 走 superseded 清理：不发 CONNECTED、不拿
+                // 唤醒锁、不启动流量轮询、不调 install。install(session) 锁内检查仍是
+                // 会话安装的原子兜底。
+                // 评审 round 8 阻塞 2c：connectedAtMs 作为候选载荷传入 commitConnected，
+                // 仅当成功登记后才写入计时字段——被拒提交绝不污染 connectedAtMs。
+                long candidateConnectedAtMs = System.currentTimeMillis();
+                String connectedMessage =
+                        "隧道已建立 · " + selectedNetwork.toUpperCase(java.util.Locale.ROOT);
+                TunnelStateCommit.BroadcastPayload connectedPayload =
+                        new TunnelStateCommit.BroadcastPayload(candidateConnectedAtMs, cumulativeRx,
+                                cumulativeTx, healthController.latencyMs(), tcpRetryRecommended,
+                                symmetricNatHelpRecommended, selectedNetwork);
+                TunnelStateCommit.Commit connectedCommit = tunnelStateCommit.commitConnected(
+                        () -> TunnelConnectEligibility.connectAllowed(
+                                manualStopRequested, networkRecovery.generation(), expectedGeneration,
+                                healthController.isAttemptActive(expectedGeneration)),
+                        expectedGeneration, TunnelState.CONNECTED, connectedMessage,
+                        myVirtualIp, peerVirtualIp, exposedLan,
+                        connectedPayload, TunnelStateCommit.NotificationAction.UPDATE);
+                scheduleStateCommitDrain();
+                if (connectedCommit == null) {
+                    throw new RecoverySupersededException();
+                }
+                // 评审 round 8 阻塞 2b：副作用（唤醒锁/流量轮询/健康会话）受有效代次/
+                // 取消状态门控——提交虽已登记，但若取消/销毁已推进代次或解除武装/置手动
+                // 停止（queued STOPPED 尚未提交），isCurrentCommit（round 8 阻塞 2a 含
+                // 代次核验）/isAttemptActive/manualStopRequested 任一失效即拒绝启动副作用，
+                // 走 superseded 清理；取消端（onDestroy 串行清理/stopTunnel）负责摘除其
+                // 可能已取得的轮询与唤醒锁。
+                if (!tunnelStateCommit.isCurrentCommit(connectedCommit)
+                        || !healthController.isAttemptActive(expectedGeneration)
+                        || manualStopRequested) {
+                    throw new RecoverySupersededException();
+                }
+                // 评审 round 8 阻塞 2c：提交成功登记后计时字段才生效。
+                connectedAtMs = candidateConnectedAtMs;
                 Log.i(TAG, "tunnel CONNECTED: myIp=" + myVirtualIp + " peerIp=" + peerVirtualIp
-                        + " health target=" + peerVirtualIp + ":" + HEALTH_PORT);
+                        + " health target=" + peerVirtualIp + ":" + peerHealthPort);
                 DiagLog.i(TAG, "CONNECTED myIp=" + myVirtualIp + " peerIp=" + peerVirtualIp);
                 networkRecovery.markConnected(expectedGeneration);
                 automaticRecoveryInProgress = false;
-                emit(TunnelState.CONNECTED, "隧道已建立 · " + selectedNetwork.toUpperCase(java.util.Locale.ROOT), myVirtualIp, peerVirtualIp, exposedLan);
                 acquireTunnelWakeLock();
                 startTrafficPolling();
-                startHealthClient();
+                // 健康会话代次绑定本次建链的 expectedGeneration（评审 round 3 阻塞 1 /
+                // round 7 阻塞 2）：资格核对与提交在 policy 监视器临界区内原子完成，
+                // 且受「该次提交仍为当前有效提交」约束，与会话快照一致。
+                startHealthClient(expectedGeneration);
 
             } catch (Exception e) {
                 String msg = e.getMessage();
@@ -1197,7 +1395,7 @@ public final class WgvpnService extends VpnService {
                 }
                 cleanupNative();
                 if (automaticRecovery) {
-                    handleAutomaticRecoveryFailure(expectedGeneration, e);
+                    handleAutomaticRecoveryFailure(owner, e);
                     return;
                 }
                 tcpRetryRecommended = TraversalPolicy.tcpRetryRecommended(connectionPreferences.tcp, errorCode, traversal == null ? java.util.Collections.emptyList() : traversal.attemptedNetworks());
@@ -1206,23 +1404,39 @@ public final class WgvpnService extends VpnService {
                         traversal != null ? traversal.localNatType() : "",
                         traversal != null ? traversal.remoteNatType() : "");
                 if (tcpRetryRecommended) msg += "\n已开启 TCP 优先，建议关闭后重试。";
-                emit(TunnelState.FAILED, msg, "", "", "");
-                // stopForeground(false)：退下前台服务，但保留 FAILED 通知，让用户看到真实失败原因。
-                // （此前传 true 会移除通知，随后 onDestroy 又 emit(STOPPED) 覆盖成「服务已停止」，
-                //   导致用户永远只看到无信息量的「服务已停止」。）
-                // onDestroy 检测到 FAILED 终态后只清理 native、不再 emit，FAILED 通知得以保留。
-                stopForeground(false);
-                stopSelf();
+                // 评审 round 7 阻塞 3 / round 9 阻塞 3a：FAILED 提交自带 NOTIFY_AND_DETACH
+                // 动作——主线程有序 drain 更新通知内容并退下前台（通知保留，用户看到真实
+                // 失败原因）；native 线程不再直接调用 stopForeground。提交经 emitGuarded
+                // 守卫（核对 !manualStopRequested && !destroyed && 实时代次 ==
+                // expectedGeneration && 唯一快照未处终态）——阻塞失败上报期间销毁/取消
+                // 已先行登记 STOPPED 时拒绝，绝不在 STOPPED 后覆盖为 FAILED。
+                boolean failedCommitted = emitGuarded(expectedGeneration,
+                        () -> !manualStopRequested && !healthController.isDestroyed(),
+                        TunnelState.FAILED, msg, "", "", "",
+                        TunnelStateCommit.NotificationAction.NOTIFY_AND_DETACH);
+                // 失败提交仍属于当前尝试时，才请求停止服务。
+                if (failedCommitted) {
+                    stopServiceForAttempt(owner);
+                }
             } finally {
                 if (traversal != null) traversal.close();
                 if (activeTraversal == traversal) activeTraversal = null;
                 if (!automaticRecovery) {
                     manualStartQueued.set(false);
+                    if (pendingStopIntent != null) {
+                        networkHandler.post(() -> {
+                            if (pendingStopIntent != null) {
+                                stopIfNoTunnelWork();
+                            }
+                        });
+                    }
                 }
                 if (attemptWs != null) {
                     attemptWs.setPeerNotifyListener(null);
                 }
-                tunnelWorkerThread = null;
+                synchronized (networkRecovery) {
+                    tunnelWorkerThread = null;
+                }
                 // 单线程 executor 会复用此线程；清掉取消留下的 interrupt 状态。
                 Thread.interrupted();
             }
@@ -1235,6 +1449,10 @@ public final class WgvpnService extends VpnService {
             throw new RecoverySupersededException();
         }
     }
+
+    // 评审 round 6 阻塞 2：原 ensureConnectEligibility（CONNECTED 发布资格显式核验）
+    // 已吸收进 tunnelStateCommit.commitConnected 的提交临界区——资格核对与逻辑状态
+    // 登记原子完成，核验与提交不再分离（判定逻辑仍在纯类 TunnelConnectEligibility）。
 
     /**
      * 迟到 generation 的远端清理不能阻塞单线程建链队列；独立执行 best-effort cancel/end。
@@ -1332,10 +1550,17 @@ public final class WgvpnService extends VpnService {
      * rekey，此时把当前采样值作为新基准（不计入 delta），避免累计值倒退。
      */
     private void startTrafficPolling() {
+        // 评审 round 9 阻塞 2：启动门控——非销毁且唯一快照仍为活动态（非终态）才允许
+        // 启动轮询；取消/销毁/终态落地后旧建链线程迟到的启动被拒（与串行清理任务的
+        // stopTrafficPolling 收口于同一 native 串行队列）。
+        if (!trafficPollAllowed()) {
+            Log.i(TAG, "traffic polling start skipped: destroyed or terminal");
+            return;
+        }
         trafficPolling = true;
         lastSampleRx = 0;
         lastSampleTx = 0;
-        tunnelLatencyMs = -1;
+        healthController.resetLatency();
         trafficHandler.postDelayed(trafficPollRunnable, TRAFFIC_POLL_INTERVAL_MS);
     }
 
@@ -1344,10 +1569,20 @@ public final class WgvpnService extends VpnService {
         trafficHandler.removeCallbacks(trafficPollRunnable);
     }
 
+    /**
+     * 流量轮询门控（评审 round 9 阻塞 2）：服务实例未销毁且唯一当前状态快照仍为
+     * 活动态（非终态）时才允许轮询。销毁/终态（STOPPED/FAILED）后不再启动或续跑
+     * 轮询——旧建链线程迟到的 startTrafficPolling 与采样续跑均被此门控拒绝。
+     */
+    private boolean trafficPollAllowed() {
+        return !healthController.isDestroyed() && !TunnelState.isTerminal(currentState());
+    }
+
     private final Runnable trafficPollRunnable = new Runnable() {
         @Override
         public void run() {
-            if (!trafficPolling || !wgRunning || peerPubkeyHex.isEmpty()) {
+            // 评审 round 9 阻塞 2：销毁/终态后不再续排采样（门控与启动/采样一致）。
+            if (!trafficPolling || !wgRunning || peerPubkeyHex.isEmpty() || !trafficPollAllowed()) {
                 return;
             }
             try {
@@ -1360,7 +1595,8 @@ public final class WgvpnService extends VpnService {
 
     /** 查询统计也进入 native 串行队列，避免与 wgStop/wgRemovePeer 并发。 */
     private void sampleTrafficAndReschedule() {
-        if (!trafficPolling || !wgRunning || peerPubkeyHex.isEmpty()) {
+        // 评审 round 9 阻塞 2：采样续跑门控——销毁/终态后不再采样或续排（与启动门控一致）。
+        if (!trafficPolling || !wgRunning || peerPubkeyHex.isEmpty() || !trafficPollAllowed()) {
             return;
         }
         try {
@@ -1378,8 +1614,10 @@ public final class WgvpnService extends VpnService {
                 }
                 lastSampleRx = rx;
                 lastSampleTx = tx;
-                // 广播最新累计流量给 UI
-                broadcastStatus(activeState, activeMessage);
+                // 流量刷新广播（评审 round 7 阻塞 2）：状态/载荷读取唯一当前状态快照
+                // （绝不越过终态、绝不读被覆写的可变字段），计数/RTT 为本次周期刷新
+                // 的对象、实时读取。
+                broadcastTrafficRefresh();
             }
         } catch (Exception e) {
             Log.w(TAG, "traffic poll error: " + e.getMessage());
@@ -1393,7 +1631,8 @@ public final class WgvpnService extends VpnService {
      * 启动隧道健康检查 TCP client（主动端角色）。
      *
      * 架构对齐桌面 p2p.rs active_health_session：
-     * - 主动端（本机）作为 client 连接被动端 server「peer_virtual_ip:HEALTH_PORT」
+     * - 主动端（本机）作为 client 连接被动端 server「peer_virtual_ip:peerHealthPort」
+     *   （协商值；对端未下发时回退 48082，见 HealthPortNegotiation）
      * - 连接成功后被动端 watchdog 取消首次连接超时判定（runtime.rs "connected" 事件）
      * - 每 5s 发 Ping / 收 Pong 维持长连接，让被动端持续判定隧道健康
      *
@@ -1404,10 +1643,7 @@ public final class WgvpnService extends VpnService {
      * 心跳失败只重连，不主动断开隧道：Android 主动端的隧道活性由 WG WgPeerLastHandshake
      * 判断；本 client 的唯一目的是让被动端 watchdog 不误判超时。
      */
-    private void startHealthClient() {
-        if (healthClientRunning) {
-            return;
-        }
+    private void startHealthClient(long expectedGeneration) {
         final long sourceDeviceId;
         try {
             sourceDeviceId = sessionStore.require().deviceId;
@@ -1419,36 +1655,62 @@ public final class WgvpnService extends VpnService {
             Log.w(TAG, "health client skipped: no peer virtual ip");
             return;
         }
-        lastHealthSuccessElapsedMs = SystemClock.elapsedRealtime();
-        healthClientRunning = true;
-        healthClientThread = new Thread(() -> healthClientLoop(sourceDeviceId), "health-client");
-        healthClientThread.start();
+        // 会话级隔离（评审 round 2 建议 5 / round 3 阻塞 1）：代次取本次建链的
+        // expectedGeneration（发布 CONNECTED 前已重新核对）、对端地址、健康端口全部
+        // 快照入不可变会话；线程在 install 前绑定、随会话在控制器锁内原子安装——
+        // 停止路径只中断绑定到本会话的线程，绝不误中断后继安装的新线程。C2：
+        // healthPort 为协商值（对端未下发时回退 48082，见 HealthPortNegotiation）。
+        HealthSessionController.Session session = new HealthSessionController.Session(
+                expectedGeneration, sourceDeviceId, peerVirtualIp, peerHealthPort);
+        Thread thread = new Thread(() -> healthClientLoop(session), "health-client");
+        session.thread = thread;
+        if (!healthController.install(session)) {
+            // 评审 round 4 阻塞 3：拒绝原因含旧会话未停止/尝试未武装/代次不符/
+            // 已取消或已销毁——一律意味着本次建链不应启动健康检查（线程不启动、
+            // 槽位不占用）。
+            Log.i(TAG, "health session install rejected (running, cancelled, destroyed, or generation mismatch); skip start (gen="
+                    + expectedGeneration + ")");
+            return;
+        }
+        thread.start();
     }
 
     /**
      * 健康心跳主循环：connect → Hello → HelloAck → 每 5s Ping/Pong。
-     * 连接失败或心跳超时则等待后重连，直到 healthClientRunning=false。
+     * 连接失败或心跳超时则等待后重连，直到本会话不再当前（评审 round 2 建议 5 /
+     * round 3 阻塞 1：会话级隔离——线程只读会话快照的地址/端口/设备 ID；共享状态
+     * 写入全部经过 HealthSessionController + 会话身份守卫，旧代次线程醒来后只
+     * 清理自己的 socket 并立即退出，绝不混用新会话的 IP，绝不误清新会话的 socket
+     * 或握手标记）。
      */
-    private void healthClientLoop(long sourceDeviceId) {
-        while (healthClientRunning) {
+    private void healthClientLoop(HealthSessionController.Session session) {
+        while (healthController.isCurrent(session)) {
             java.net.Socket socket = null;
             try {
-                healthHandshakeReady = false;
                 socket = new java.net.Socket();
-                socket.connect(new java.net.InetSocketAddress(peerVirtualIp, HEALTH_PORT),
+                // 先发布再 connect：stopHealthClient 可经 beginStop 捕获关闭正在
+                // connect 的 socket，使 connect 立即抛异常退出，旧线程不会占用
+                // 槽位长达 10 秒。
+                healthController.publishSocket(session, socket);
+                if (!healthController.isCurrent(session)) {
+                    closeQuietly(socket);
+                    break;
+                }
+                healthController.markHandshakeDown(session);
+                socket.connect(new java.net.InetSocketAddress(session.peerVirtualIp, session.healthPort),
                         HEALTH_CONNECT_TIMEOUT_SEC * 1000);
                 socket.setSoTimeout(HEALTH_PONG_TIMEOUT_SEC * 1000);
-                healthSocket = socket;
-                Log.i(TAG, "health client connected to " + peerVirtualIp + ":" + HEALTH_PORT);
+                Log.i(TAG, "health client connected to " + session.peerVirtualIp + ":" + session.healthPort
+                        + " (gen=" + session.generation + ")");
 
                 java.io.DataInputStream in = new java.io.DataInputStream(
                         new java.io.BufferedInputStream(socket.getInputStream()));
                 java.io.DataOutputStream out = new java.io.DataOutputStream(
                         new java.io.BufferedOutputStream(socket.getOutputStream()));
 
-                // 1. Hello 握手（对齐桌面 p2p.rs:340）
+                // 1. Hello 握手（对齐桌面 p2p.rs:340；设备 ID 取自会话快照）
                 String hello = "{\"t\":\"Hello\",\"c\":{\"source_device_id\":"
-                        + sourceDeviceId + ",\"protocol_version\":"
+                        + session.sourceDeviceId + ",\"protocol_version\":"
                         + TUNNEL_CONTROL_PROTOCOL_VERSION + "}}";
                 HealthFrameCodec.write(out, hello);
                 byte[] ackBytes = HealthFrameCodec.read(in);
@@ -1466,31 +1728,37 @@ public final class WgvpnService extends VpnService {
                 }
                 int remoteVersion = ackC.optInt("protocol_version", 0);
                 if (remoteVersion > 0 && remoteVersion < TUNNEL_CONTROL_PROTOCOL_MIN_COMPAT) {
-                    healthFailReason = "对端客户端协议版本过旧（对端 v" + remoteVersion
+                    String tooOldReason = "对端客户端协议版本过旧（对端 v" + remoteVersion
                             + "，本端要求 ≥ v" + TUNNEL_CONTROL_PROTOCOL_MIN_COMPAT
                             + "），请升级对端客户端后重试";
+                    healthController.recordFailReason(session, tooOldReason);
                     Log.w(TAG, "health hello ack protocol too old: " + ack);
-                    throw new java.io.IOException(healthFailReason);
+                    throw new java.io.IOException(tooOldReason);
                 }
                 if (remoteVersion > TUNNEL_CONTROL_PROTOCOL_VERSION) {
                     Log.i(TAG, "health handshake ok with peer protocol v" + remoteVersion
                             + " (local v" + TUNNEL_CONTROL_PROTOCOL_VERSION + ", compatible)");
                 }
-                healthFailReason = "";
-                healthHandshakeReady = true;
-                Log.i(TAG, "health handshake ok, starting heartbeat");
-                tunnelLatencyMs = -1;
-                emitStatusOnly();
+                // RTT 重置、握手就绪、失败原因清空——同一临界区内原子完成且带身份
+                // 校验（评审 round 3 阻塞 1）；本会话仍当前才刷新 UI。
+                boolean handshakeCurrent = healthController.markHandshakeReady(session);
+                Log.i(TAG, "health handshake ok, starting heartbeat (gen=" + session.generation + ")");
+                if (handshakeCurrent) {
+                    emitStatusOnly();
+                }
 
                 // 2. 心跳循环：每 5s 发 Ping，等 Pong（对齐桌面 p2p.rs:398-419）
-                while (healthClientRunning && !socket.isClosed()) {
-                    SpeedTestRequest speedRequest = takePendingSpeedTest();
+                while (healthController.isCurrent(session) && !socket.isClosed()) {
+                    // 会话绑定认领（评审 round 3 阻塞 1）：只认领绑定到本会话的请求
+                    // ——旧会话不误认领、请求不流向错误会话；测速目标地址取会话快照。
+                    SpeedTestRequest speedRequest =
+                            (SpeedTestRequest) healthController.claimSpeedTest(session);
                     if (speedRequest != null) {
-                        runSpeedTest(in, out, speedRequest);
+                        runSpeedTest(in, out, speedRequest, session);
                         continue;
                     }
                     long ts = System.currentTimeMillis();
-                    long reportedRttMs = tunnelLatencyMs;
+                    long reportedRttMs = healthController.latencyMs();
                     String ping = "{\"t\":\"Ping\",\"c\":{\"ts\":" + ts
                             + (reportedRttMs >= 0
                             ? ",\"reported_rtt_ms\":" + reportedRttMs : "")
@@ -1507,7 +1775,8 @@ public final class WgvpnService extends VpnService {
                             JSONObject requestContent = pong.optJSONObject("c");
                             long requestId = requestContent == null
                                     ? 0 : requestContent.optLong("request_id", 0);
-                            if (requestId <= 0 || remoteSpeedRequestId != null || speedTestRunning) {
+                            if (requestId <= 0 || remoteSpeedRequestId != null
+                                    || healthController.isSpeedTestRunning()) {
                                 sendSpeedTestError(out, requestId, "测速正在进行");
                             } else {
                                 // 请求可能先于本次 Pong 到达。先保存请求并继续读取 Pong，
@@ -1526,18 +1795,17 @@ public final class WgvpnService extends VpnService {
                     }
                     long rawRttMs = Math.max(0L, Math.round(
                             (SystemClock.elapsedRealtimeNanos() - startedNanos) / 1_000_000.0));
-                    long previousLatencyMs = tunnelLatencyMs;
-                    tunnelLatencyMs = rawRttMs;
-                    lastHealthSuccessElapsedMs = SystemClock.elapsedRealtime();
-                    if (tunnelLatencyMs != previousLatencyMs) {
+                    // RTT/成功时间更新——同一临界区内写入且带身份校验（评审 round 3
+                    // 阻塞 1）；仍当前且 RTT 有变化才刷新 UI。
+                    if (healthController.recordPong(session, rawRttMs)) {
                         emitStatusOnly();
                     }
                     if (remoteSpeedRequestId != null) {
-                        handleRemoteSpeedTest(in, out, remoteSpeedRequestId);
+                        handleRemoteSpeedTest(in, out, remoteSpeedRequestId, session);
                     }
                     // 等待下一个心跳周期（sleep 5s，可被 stop 唤醒）
                     long deadline = System.currentTimeMillis() + HEALTH_PING_INTERVAL_SEC * 1000L;
-                    while (healthClientRunning && System.currentTimeMillis() < deadline) {
+                    while (healthController.isCurrent(session) && System.currentTimeMillis() < deadline) {
                         try {
                             Thread.sleep(Math.min(500L, deadline - System.currentTimeMillis()));
                         } catch (InterruptedException ie) {
@@ -1547,23 +1815,30 @@ public final class WgvpnService extends VpnService {
                     }
                 }
             } catch (Exception e) {
-                if (healthClientRunning) {
+                if (healthController.isCurrent(session)) {
                     // 连接/心跳失败：记录原因，测速入口能在等待 60s 超时前给出具体解释。
-                    healthFailReason = "健康通道连接失败（将自动重试）：" + e.getMessage();
+                    // 旧会话不写共享失败原因（会话身份守卫）。
+                    healthController.recordFailReason(session, "健康通道连接失败（将自动重试）：" + e.getMessage());
                     Log.w(TAG, "health client error (will reconnect): " + e.getMessage());
                 }
             } finally {
-                healthHandshakeReady = false;
+                // 会话级隔离：仅当本会话仍当前才清理共享状态；旧会话只关闭
+                // 自己的 socket，绝不动新会话的标记或连接槽位。
+                healthController.markHandshakeDown(session);
                 if (socket != null) {
-                    try { socket.close(); } catch (Exception ignored) {}
+                    closeQuietly(socket);
                 }
-                healthSocket = null;
+                healthController.clearSocketIfOwn(socket);
             }
-            recordHealthSessionEnded();
+            if (!healthController.isCurrent(session)) {
+                // 会话已被替换或停止：不记录健康会话结束、不等待重连，立即退出。
+                break;
+            }
+            recordHealthSessionEnded(session);
             // 重连前等待（对齐桌面 wgvpn_health_monitor_loop 5s 退避）
-            if (healthClientRunning) {
+            if (healthController.isCurrent(session)) {
                 long deadline = System.currentTimeMillis() + HEALTH_RECONNECT_DELAY_SEC * 1000L;
-                while (healthClientRunning && System.currentTimeMillis() < deadline) {
+                while (healthController.isCurrent(session) && System.currentTimeMillis() < deadline) {
                     try {
                         Thread.sleep(Math.min(500L, deadline - System.currentTimeMillis()));
                     } catch (InterruptedException ie) {
@@ -1573,50 +1848,90 @@ public final class WgvpnService extends VpnService {
                 }
             }
         }
-        Log.i(TAG, "health client loop exited");
+        Log.i(TAG, "health client loop exited (gen=" + session.generation + ")");
     }
 
-    /**
-     * 健康连接断开后允许短暂重连，但不能无限保持 UI 的 CONNECTED 假象。
-     * elapsedRealtime 不受系统时间校准影响，适合判断真实失联时长。
-     */
-    private void recordHealthSessionEnded() {
-        if (!healthClientRunning || !TunnelState.CONNECTED.equals(activeState)) {
+    // ---- 会话级隔离守卫（评审 round 2 建议 5 / round 3 阻塞 1）----
+    // 全部会话身份守卫的读写已收敛进 HealthSessionController（单一内部锁、JVM
+    // 单测直接覆盖交错用例）；本类不再持有健康会话共享状态字段与守护锁。
+
+    private static void closeQuietly(java.net.Socket socket) {
+        try {
+            socket.close();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void recordHealthSessionEnded(HealthSessionController.Session session) {
+        if (!healthController.isRunning() || !TunnelState.CONNECTED.equals(currentState())) {
             return;
         }
-        long elapsedMs = SystemClock.elapsedRealtime() - lastHealthSuccessElapsedMs;
+        long elapsedMs = healthController.elapsedSinceLastSuccessMs();
         if (elapsedMs < HEALTH_UNHEALTHY_TIMEOUT_MS) {
             return;
         }
-        Log.w(TAG, "health unavailable for " + elapsedMs + "ms; stopping stale tunnel");
-        manualStopRequested = true;
-        cancelNetworkRecovery();
-        enqueueStopTunnel("隧道健康检查超时，已断开");
+        Log.w(TAG, "health unavailable for " + elapsedMs + "ms; submitting guarded stop task");
+        StopClaimGate.Owner owner = activeAttempt;
+        try {
+            executor.execute(() -> {
+                HealthSessionController.StopTargets targets = stopClaimGate.claimTimeoutStop(
+                        owner, healthController, session, HEALTH_UNHEALTHY_TIMEOUT_MS, () -> {
+                            manualStopRequested = true;
+                            automaticRecoveryInProgress = false;
+                            networkRecovery.cancel();
+                        });
+                if (targets == null) {
+                    Log.i(TAG, "health timeout stop skipped: owner already stopping or session no longer eligible");
+                    return;
+                }
+                try {
+                    healthController.markCancelledForAttempt(owner.generation);
+                    stopTrafficPolling();
+                    shutdownCapturedHealthTargets(targets);
+                    finishTunnelTeardown("隧道健康检查超时，已断开", owner);
+                } finally {
+                    stopClaimGate.release(owner);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            Log.w(TAG, "health timeout stop ignored: native executor closed", e);
+        }
     }
 
     /** 从 UI 收到测速请求后，交给 health 线程串行执行，避免并发读写控制连接。 */
     private void startSpeedTest() {
         // TCP connect 早于 HelloAck，必须确认握手完成；否则测速任务可能被投递给
-        // 即将关闭的连接，并一直等到总超时。
-        if (!TunnelState.CONNECTED.equals(activeState) || peerVirtualIp.isEmpty()
-                || !healthClientRunning || healthSocket == null || !healthHandshakeReady) {
-            String reason = healthFailReason == null || healthFailReason.isEmpty()
+        // 即将关闭的连接，并一直等到总超时。门禁读取全部来自会话快照（评审
+        // round 3 阻塞 1）：测速目标地址取本会话的不可变 peerVirtualIp 快照，
+        // 绝不读取可变字段。
+        HealthSessionController.Session gated = healthController.currentSession();
+        if (!TunnelState.CONNECTED.equals(currentState()) || gated == null
+                || gated.peerVirtualIp == null || gated.peerVirtualIp.isEmpty()
+                || healthController.currentSocket() == null || !healthController.isHandshakeReady()) {
+            String failReason = healthController.failReason();
+            String reason = failReason == null || failReason.isEmpty()
                     ? "隧道未连接或健康通道尚未就绪"
-                    : healthFailReason;
+                    : failReason;
             broadcastSpeedResult(false, 0, 0, 0, reason);
             return;
         }
-        synchronized (speedTestLock) {
-            if (speedTestRunning) {
-                broadcastSpeedResult(false, 0, 0, 0, "测速正在进行");
-                return;
-            }
-            speedTestRunning = true;
+        // 评审 round 4 阻塞 1：测速门以会话身份令牌占用——tryBeginSpeedTest 在
+        // 同一锁内校验「本会话仍当前且门空闲」并签发令牌；会话过期或门被占用
+        // 返回 null，旧线程不能占用新会话的测速门。
+        HealthSessionController.SpeedTestHandle handle = healthController.tryBeginSpeedTest(gated);
+        if (handle == null) {
+            broadcastSpeedResult(false, 0, 0, 0, "测速正在进行或健康会话已变化");
+            return;
         }
         controlExecutor.execute(() -> {
             SpeedTestRequest request = new SpeedTestRequest();
-            synchronized (speedTestLock) {
-                pendingSpeedTest = request;
+            // 评审 round 4 阻塞 1：offer 在同一锁内校验「绑定会话仍当前」（预约与
+            // 入队原子）；会话已过期立即拒绝——请求不入队、不占用 control executor
+            // 一整个测速超时，直接置失败并释放门。
+            if (!healthController.offerSpeedTest(request, gated)) {
+                healthController.endSpeedTest(handle);
+                broadcastSpeedResult(false, 0, 0, 0, "健康会话已变化，测速已取消");
+                return;
             }
             try {
                 if (!request.completed.await(SPEED_TEST_TOTAL_TIMEOUT_SEC, TimeUnit.SECONDS)) {
@@ -1637,26 +1952,20 @@ public final class WgvpnService extends VpnService {
             } catch (Exception e) {
                 broadcastSpeedResult(false, 0, 0, 0, "测速结果解析失败：" + e.getMessage());
             } finally {
-                synchronized (speedTestLock) {
-                    if (pendingSpeedTest == request) pendingSpeedTest = null;
-                    speedTestRunning = false;
-                }
+                healthController.clearSpeedTestIfSame(request);
+                // 评审 round 4 阻塞 1：仅当身份令牌恰为当前持门者才释放门——旧任务
+                // 结束不能提前释放新会话进行中的测速门。
+                healthController.endSpeedTest(handle);
             }
         });
     }
 
-    private SpeedTestRequest takePendingSpeedTest() {
-        synchronized (speedTestLock) {
-            SpeedTestRequest request = pendingSpeedTest;
-            pendingSpeedTest = null;
-            return request;
-        }
-    }
-
     /** 桌面端同款流程：5 次 RTT → 上传、下载各自 SpeedStart/Ready + 单向 TCP 测速。 */
-    private void runSpeedTest(java.io.DataInputStream in, java.io.DataOutputStream out, SpeedTestRequest request) {
+    private void runSpeedTest(java.io.DataInputStream in, java.io.DataOutputStream out,
+                              SpeedTestRequest request, HealthSessionController.Session session) {
         try {
-            request.resultJson = performSpeedTest(in, out).toString();
+            // 测速目标地址取会话不可变快照（评审 round 3 阻塞 1）；48084 测速端口不变。
+            request.resultJson = performSpeedTest(in, out, session.peerVirtualIp).toString();
         } catch (Exception e) {
             request.error = e.getMessage() == null ? "测速失败" : e.getMessage();
         } finally {
@@ -1666,16 +1975,17 @@ public final class WgvpnService extends VpnService {
 
     /** 被动端下发请求后仍由本主动端作为 client 执行，并将主动端视角结果回传。 */
     private void handleRemoteSpeedTest(java.io.DataInputStream in, java.io.DataOutputStream out,
-                                       long requestId) throws Exception {
-        synchronized (speedTestLock) {
-            if (speedTestRunning) {
-                sendSpeedTestError(out, requestId, "测速正在进行");
-                return;
-            }
-            speedTestRunning = true;
+                                       long requestId, HealthSessionController.Session session) throws Exception {
+        // 评审 round 4 阻塞 1：测速门以会话身份令牌占用——会话过期（被替换/停止）
+        // 返回 null，旧线程不能占用新会话的测速门。
+        HealthSessionController.SpeedTestHandle handle = healthController.tryBeginSpeedTest(session);
+        if (handle == null) {
+            sendSpeedTestError(out, requestId, "测速正在进行或健康会话已变化");
+            return;
         }
         try {
-            JSONObject content = performSpeedTest(in, out).put("request_id", requestId);
+            // 测速目标地址取会话不可变快照（评审 round 3 阻塞 1）；48084 测速端口不变。
+            JSONObject content = performSpeedTest(in, out, session.peerVirtualIp).put("request_id", requestId);
             HealthFrameCodec.write(out, new JSONObject()
                     .put("t", "SpeedTestResult")
                     .put("c", content)
@@ -1684,14 +1994,14 @@ public final class WgvpnService extends VpnService {
             sendSpeedTestError(out, requestId,
                     e.getMessage() == null ? "测速失败" : e.getMessage());
         } finally {
-            synchronized (speedTestLock) {
-                speedTestRunning = false;
-            }
+            // 评审 round 4 阻塞 1：仅当身份令牌匹配当前持门者才释放。
+            healthController.endSpeedTest(handle);
         }
     }
 
     private JSONObject performSpeedTest(java.io.DataInputStream in,
-                                        java.io.DataOutputStream out) throws Exception {
+                                        java.io.DataOutputStream out,
+                                        String targetAddress) throws Exception {
         long totalLatencyMs = 0;
         for (int i = 0; i < SPEED_TEST_PING_COUNT; i++) {
             long nonce = System.nanoTime();
@@ -1706,8 +2016,8 @@ public final class WgvpnService extends VpnService {
             }
             totalLatencyMs += TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
         }
-        double uploadMbps = runSpeedTestDirection(in, out, false);
-        double downloadMbps = runSpeedTestDirection(in, out, true);
+        double uploadMbps = runSpeedTestDirection(in, out, false, targetAddress);
+        double downloadMbps = runSpeedTestDirection(in, out, true, targetAddress);
         return new JSONObject()
                 .put("latency_ms", totalLatencyMs / (double) SPEED_TEST_PING_COUNT)
                 .put("upload_mbps", uploadMbps)
@@ -1716,14 +2026,15 @@ public final class WgvpnService extends VpnService {
 
     /** 单方向测速前都重新启动一次对端 one-off riperf3 server，对齐桌面端。 */
     private double runSpeedTestDirection(java.io.DataInputStream in, java.io.DataOutputStream out,
-                                         boolean reverse) throws Exception {
+                                         boolean reverse, String targetAddress) throws Exception {
         HealthFrameCodec.write(out, "{\"t\":\"SpeedStart\"}");
         JSONObject ready = readSpeedControlMessage(in, out);
         if (!"SpeedReady".equals(ready.optString("t", ""))) {
             throw new java.io.IOException("对端未准备测速：" + ready);
         }
+        // 目标地址来自会话不可变快照参数（评审 round 3 阻塞 1）；SPEED_TEST_PORT（48084）不变。
         JSONObject nativeResult = new JSONObject(Riperf3Native.runClient(
-                peerVirtualIp, SPEED_TEST_PORT, SPEED_TEST_DURATION_SEC, reverse));
+                targetAddress, SPEED_TEST_PORT, SPEED_TEST_DURATION_SEC, reverse));
         double mbps = nativeResult.optDouble("mbps", -1);
         if (mbps < 0) throw new java.io.IOException("测速结果缺少吞吐数据");
         return mbps;
@@ -1768,12 +2079,36 @@ public final class WgvpnService extends VpnService {
     /**
      * 停止健康 client：尽力发 Stop 通知让被动端即时清理（对齐桌面 notify_remote_tunnel_stop），
      * 然后关闭 socket。发 Stop 失败静默忽略（被动端有 60s 心跳超时兜底）。
+     *
+     * 会话级隔离（评审 round 3 阻塞 1 / round 4 阻塞 1）：beginStop 在控制器锁内
+     * 原子捕获并作废（会话、绑定线程、socket、待认领测速请求）并清握手标记、作废
+     * 测速操作身份、释放门——旧健康线程醒来后发现自己会话已作废，只清理自己的
+     * socket；本方法在锁外只关闭/中断/唤醒捕获到的局部目标对象，显式停止、
+     * onDestroy 与 executor 停止并发时不会空指针、不会误中断新线程，旧任务的
+     * endSpeedTest(旧令牌) 也不会影响新会话的门。
      */
     private void stopHealthClient() {
-        healthClientRunning = false;
-        healthHandshakeReady = false;
-        failPendingSpeedTest("健康通道已断开，测速已取消");
-        java.net.Socket socket = healthSocket;
+        shutdownCapturedHealthTargets(healthController.beginStop());
+    }
+
+    /**
+     * 锁外关闭/唤醒捕获到的停止目标（评审 round 5 阻塞 1 阶段 2 共用体）：
+     * 待认领测速请求置失败并唤醒 → 发 Stop 帧 → 关闭 socket → 中断绑定线程。
+     * stopHealthClient（beginStop 路径）与 watchdog 停机任务（claimTimeoutStop
+     * 路径）共用——两条路径的目标都在控制器锁内原子捕获，本方法只对局部捕获
+     * 对象做 I/O，不持有任何锁、不触碰共享状态；显式停止、onDestroy、executor
+     * 停止与 watchdog 停机并发时不会空指针、不会误中断新线程。
+     */
+    private void shutdownCapturedHealthTargets(HealthSessionController.StopTargets targets) {
+        // 评审 round 4 阻塞 1：待认领测速请求随会话一并原子捕获并取消，锁外只唤醒
+        // 捕获到的请求；旧 control 任务随后的 offer 由 offerSpeedTest 锁内校验，
+        // 过期请求立即被拒绝（不再两步取走）。
+        SpeedTestRequest pending = (SpeedTestRequest) targets.speedTestRequest;
+        if (pending != null) {
+            pending.error = "健康通道已断开，测速已取消";
+            pending.completed.countDown();
+        }
+        java.net.Socket socket = targets.socket;
         if (socket != null && !socket.isClosed()) {
             try {
                 java.io.DataOutputStream out = new java.io.DataOutputStream(
@@ -1785,23 +2120,52 @@ public final class WgvpnService extends VpnService {
             }
             try { socket.close(); } catch (Exception ignored) {}
         }
-        healthSocket = null;
-        // 唤醒可能正在 sleep 的心跳线程
-        if (healthClientThread != null) {
-            healthClientThread.interrupt();
-            healthClientThread = null;
+        // 唤醒可能正在 sleep 的心跳线程：只中断绑定到被捕获会话的线程——即使
+        // 此后已安装新会话，也绝不误中断它的线程。
+        Thread thread = targets.thread;
+        if (thread != null) {
+            thread.interrupt();
         }
         Log.i(TAG, "health client stopped");
     }
 
-    private void failPendingSpeedTest(String error) {
-        synchronized (speedTestLock) {
-            if (pendingSpeedTest != null) {
-                pendingSpeedTest.error = error;
-                pendingSpeedTest.completed.countDown();
-                pendingSpeedTest = null;
+    /** 串行清理旧资源，仅为仍持有尝试的停止任务提交终态。 */
+    private void finishTunnelTeardown(String message, StopClaimGate.Owner owner) {
+        String cleanupError = cleanupNative();
+        resetTunnelCounters();
+        synchronized (networkRecovery) {
+            if (owner != activeAttempt || healthController.isDestroyed()) {
+                return;
+            }
+            if (cleanupError.isEmpty()) {
+                emit(TunnelState.STOPPED, message, "", "", "",
+                        TunnelStateCommit.NotificationAction.DISMISS_FOREGROUND);
+            } else {
+                emit(TunnelState.FAILED, "隧道清理失败：" + cleanupError, "", "", "",
+                        TunnelStateCommit.NotificationAction.NOTIFY_AND_DETACH);
             }
         }
+        if (!cleanupError.isEmpty()) {
+            Log.e(TAG, "tunnel cleanup incomplete: " + cleanupError);
+        }
+        stopServiceForAttempt(owner);
+    }
+
+    private void stopServiceForAttempt(StopClaimGate.Owner owner) {
+        networkHandler.post(() -> stopServiceOnMain(owner));
+    }
+
+    // 与 onStartCommand 在主线程串行。迟到的 QUERY 可用新投递的 startId 重试。
+    private void stopServiceOnMain(StopClaimGate.Owner owner) {
+        if (owner != activeAttempt) {
+            if (pendingStopIntent == owner) {
+                pendingStopIntent = null;
+            }
+            return;
+        }
+        boolean stopped = stopSelfResult(latestDeliveredStartId);
+        Log.i(TAG, "stopSelfResult(" + latestDeliveredStartId + ") -> " + stopped);
+        pendingStopIntent = stopped ? null : owner;
     }
 
     private void acquireTunnelWakeLock() {
@@ -1862,46 +2226,45 @@ public final class WgvpnService extends VpnService {
         }
     }
 
-    /**
-     * 断开隧道，对齐桌面 stop_wgvpn 清理顺序。
-     */
-    private void stopTunnel(String message) {
+    private void stopTunnel(String message, StopClaimGate.Owner owner) {
+        healthController.markCancelledForAttempt(owner.generation);
         stopTrafficPolling();
         stopHealthClient();
-        String cleanupError = cleanupNative();
-        connectedAtMs = 0;
-        cumulativeRx = 0;
-        cumulativeTx = 0;
-        lastSampleRx = 0;
-        lastSampleTx = 0;
-        tunnelLatencyMs = -1;
-        if (cleanupError.isEmpty()) {
-            emit(TunnelState.STOPPED, message, "", "", "");
-            stopForeground(true);
-        } else {
-            Log.e(TAG, "tunnel cleanup incomplete: " + cleanupError);
-            emit(TunnelState.FAILED, "隧道清理失败：" + cleanupError, "", "", "");
-            stopForeground(false);
-        }
-        stopSelf();
+        finishTunnelTeardown(message, owner);
     }
 
-    /** 所有 native 销毁操作与建链操作共用同一个单线程队列，调用方不得直接清理。 */
     private void enqueueStopTunnel(String message) {
-        if (!stopQueued.compareAndSet(false, true)) {
-            return;
-        }
         try {
-            executor.execute(() -> {
-                try {
-                    stopTunnel(message);
-                } finally {
-                    stopQueued.set(false);
+            Runnable cancelSignal = stopClaimGate.enqueueStop(() -> activeAttempt, () -> {
+                healthController.markCancelled();
+                cancelRecoveryLocked();
+                // 线程由串行队列复用，必须在它退出本次建链前中断。
+                Thread worker = tunnelWorkerThread;
+                if (worker != null) {
+                    worker.interrupt();
                 }
-            });
+                TraversalClient traversal = activeTraversal;
+                return traversal == null ? null : traversal::cancelSignal;
+            }, owner -> stopTunnel(message, owner));
+            if (cancelSignal != null) {
+                cancelSignal.run();
+            }
         } catch (RejectedExecutionException e) {
-            stopQueued.set(false);
             Log.w(TAG, "stop ignored because native executor is closed", e);
+        }
+    }
+
+    /**
+     * 关闭原 TUN fd 并记录异常（评审 round 2 建议 7）。TunFdHandoff 保证本方法
+     * 是 wgStart 调用结束后（成功、失败、抛异常）的唯一关闭出口；Go 侧
+     * WgStartWithBorrowedTunFd 已复制该 fd 并只负责关闭副本。极端路径下关闭
+     * 失败会如实记日志，fd 可能滞留到进程退出。
+     */
+    private static void closeOriginalTunFdQuietly(ParcelFileDescriptor descriptor) {
+        try {
+            descriptor.close();
+        } catch (Exception e) {
+            Log.w(TAG, "tunFd close error: " + e.getMessage());
         }
     }
 
@@ -1911,9 +2274,9 @@ public final class WgvpnService extends VpnService {
     private String cleanupNative() {
         StringBuilder errors = new StringBuilder();
         releaseTunnelWakeLock();
-        // wgStart 成功后 TUN fd 已通过 detachFd() 转交 native。必须在修改
-        // wgRunning 前保存所有权，避免 wgStop 后再次关闭同一个 fd。
-        boolean tunOwnedByJava = !wgRunning;
+        // TUN fd 不再在这里处理（评审 round 2 建议 7）：原 fd 生命周期由建链
+        // 流程的局部 PFD + TunFdHandoff 收敛（wgStart 调用结束后恰一次关闭），
+        // 副本由 wgStop 关闭；清理只负责 WG peer、gonc tunnel 与 WG 实例。
         Exception peerRemovalError = null;
         // 移除 WG peer
         if (wgRunning && !peerPubkeyHex.isEmpty()) {
@@ -1937,14 +2300,11 @@ public final class WgvpnService extends VpnService {
                 appendCleanupError(errors, "停止 UDP tunnel", e);
             }
         }
-        // 停止 userspace WG
+        // 停止 userspace WG（副本由 wgStop 关闭）
         if (wgRunning) {
             try {
                 Libwgmobile.wgStop();
                 wgRunning = false;
-                // wgStart 成功后 fd 已由 native 接管，wgStop 成功即代表该 fd
-                // 已完成释放；这里只丢弃 Java 侧已 detach 的包装对象。
-                tunFd = null;
                 peerPubkeyHex = "";
             } catch (Exception e) {
                 Log.w(TAG, "wgStop error: " + e.getMessage());
@@ -1952,18 +2312,6 @@ public final class WgvpnService extends VpnService {
                     appendCleanupError(errors, "移除 WireGuard peer", peerRemovalError);
                 }
                 appendCleanupError(errors, "停止 WireGuard", e);
-            }
-        }
-        // 关闭 TUN fd。
-        // 成功路径下 fd 已 detachFd() 转交 native（由 WgStop 关闭），这里 tunFd 不可再关；
-        // 仅在 wgStart 之前失败（wgRunning=false，fd 仍归 Java）时由这里负责关闭。
-        if (tunFd != null && tunOwnedByJava) {
-            try {
-                tunFd.close();
-                tunFd = null;
-            } catch (Exception e) {
-                Log.w(TAG, "tunFd close error: " + e.getMessage());
-                appendCleanupError(errors, "关闭 TUN", e);
             }
         }
         return errors.toString();
@@ -1978,43 +2326,234 @@ public final class WgvpnService extends VpnService {
         }
     }
 
+    /**
+     * 状态发射入口（评审 round 6 阻塞 2 / round 7 阻塞 1、2、3）：状态提交经协调器——
+     * 资格核对（CONNECTED）、唯一当前状态快照更新、按提交序号入队与不可变派发
+     * 快照捕获全部在 policy 监视器（networkRecovery）同一临界区内完成；真实广播/
+     * 通知与前台通知动作由主线程单线程有序派发器（drainStateCommits）按提交顺序
+     * 执行。可变字段覆写模式（applyCommittedState）已移除：状态读取一律经唯一
+     * 当前状态快照（currentState()/currentCommit()）。
+     */
     private void emit(String state, String message, String vIp, String peerIp, String lan) {
-        DiagLog.i(TAG, "state=" + state + " msg=" + message);
-        activeState = state;
-        activeMessage = message;
-        // 仅在传入非空值时更新对应字段；传 "" 表示「该字段本阶段无新值，保持不变」。
-        // 历史 bug：PUNCHING 等中间阶段 emit(...,"","","","") 会用空串覆盖已解析的
-        // exposedLan，导致后续 addRoute/AllowedIPs 丢失 LAN 网段。用 isEmpty 守卫即可。
-        if (vIp != null && !vIp.isEmpty()) myVirtualIp = vIp;
-        if (peerIp != null && !peerIp.isEmpty()) peerVirtualIp = peerIp;
-        if (lan != null && !lan.isEmpty()) exposedLan = lan;
-        broadcastStatus(state, message);
-        updateNotification(state, message);
+        emit(state, message, vIp, peerIp, lan, TunnelStateCommit.NotificationAction.UPDATE);
     }
 
     /**
-     * 仅用当前最新状态向外广播一次，不改任何内部状态字段。
-     * 用于响应 ACTION_QUERY（Activity 配置变更后回查），避免 emit 改状态引发递归。
+     * 带通知动作的状态发射入口（评审 round 7 阻塞 3）：STOPPED 携带
+     * DISMISS_FOREGROUND（随提交撤销前台通知）、FAILED 携带 NOTIFY_AND_DETACH
+     * （更新通知并退下前台、通知保留），其余默认 UPDATE——通知动作全部在主线程
+     * drain 中按提交顺序执行。
      */
-    private void emitStatusOnly() {
-        broadcastStatus(activeState, activeMessage);
+    private void emit(String state, String message, String vIp, String peerIp, String lan,
+                      TunnelStateCommit.NotificationAction notificationAction) {
+        // 派发快照字段解析：非空参数取新值，"" 表示「该字段本阶段无新值，保持不变」
+        // （历史语义保留——PUNCHING 等中间阶段 emit(...,"","","","") 绝不覆盖已解析
+        // 的 LAN 网段）；快照捕获后不可变，drain 绝不混读可变字段。
+        String resolvedVirtualIp = vIp != null && !vIp.isEmpty() ? vIp : myVirtualIp;
+        String resolvedPeerIp = peerIp != null && !peerIp.isEmpty() ? peerIp : peerVirtualIp;
+        String resolvedLan = lan != null && !lan.isEmpty() ? lan : exposedLan;
+        tunnelStateCommit.commit(state, message, resolvedVirtualIp, resolvedPeerIp, resolvedLan,
+                currentBroadcastPayload(), notificationAction);
+        scheduleStateCommitDrain();
     }
 
-    private void broadcastStatus(String state, String message) {
+    /**
+     * 所属有效尝试的进度提交（评审 round 8 阻塞 3）：建链/恢复阶段的中间状态进度
+     * 更新（PREPARING/EXCHANGING/PUNCHING/CONNECTING/WAITING_APPROVAL 等 UPDATE）经
+     * TunnelStateCommit.commitForAttempt 在 policy 监视器同一临界区内核对「唯一快照
+     * 未处终态 && 实时代次 == expectedGeneration && 未手动停止 && 尝试仍武装」，只有
+     * 所属有效尝试才能提交；已失效尝试（取消/销毁/代次推进/终态已提交）的进度提交
+     * 直接被拒、不改变快照、不入队 UPDATE 通知，绝不使快照从 STOPPED/FAILED 倒退。
+     * attemptValid 核对零 I/O（手动停止标志 + 尝试武装状态），锁序 policy → controller
+     * 单向无环。终态提交（STOPPED/FAILED）与恢复状态（DEGRADED）不走本入口——它们
+     * 是系统级状态转换/终态，经 emit 无条件提交。
+     */
+    private void emitProgress(long expectedGeneration, String state, String message,
+                              String vIp, String peerIp, String lan) {
+        emitGuarded(expectedGeneration,
+                () -> !manualStopRequested && healthController.isAttemptActive(expectedGeneration),
+                state, message, vIp, peerIp, lan, TunnelStateCommit.NotificationAction.UPDATE);
+    }
+
+    /**
+     * 受守卫的状态提交（评审 round 9 阻塞 3a）：经 TunnelStateCommit.commitForAttempt 在
+     * policy 监视器同一临界区内核对「唯一快照未处终态 && 实时代次 == expectedGeneration
+     * && validity」，全部成立才登记入队；失效（手动停止/销毁/代次推进/终态已提交）
+     * 直接被拒、不改变快照、不入队通知。validity 为零 I/O 核对（手动停止标志/销毁/
+     * 尝试武装状态），在 policy 监视器内调用，锁序 policy → controller 单向无环。
+     * 用于恢复（DEGRADED）与失败（FAILED）提交——绝不在 STOPPED/取消/销毁后覆盖。
+     */
+    private boolean emitGuarded(long expectedGeneration, BooleanSupplier validity,
+                                String state, String message, String vIp, String peerIp, String lan,
+                                TunnelStateCommit.NotificationAction notificationAction) {
+        String resolvedVirtualIp = vIp != null && !vIp.isEmpty() ? vIp : myVirtualIp;
+        String resolvedPeerIp = peerIp != null && !peerIp.isEmpty() ? peerIp : peerVirtualIp;
+        String resolvedLan = lan != null && !lan.isEmpty() ? lan : exposedLan;
+        TunnelStateCommit.Commit commit = tunnelStateCommit.commitForAttempt(expectedGeneration,
+                validity, state, message, resolvedVirtualIp, resolvedPeerIp, resolvedLan,
+                currentBroadcastPayload(), notificationAction);
+        scheduleStateCommitDrain();
+        // 评审 round 10 阻塞 3a：返回提交结果——调用方据此决定后续动作（仅本次提交
+        // 仍为当前所有者时才执行清理/停服务/排回调）。
+        return commit != null;
+    }
+
+    /**
+     * 唯一当前状态快照的 state（评审 round 7 阻塞 2）：所有守卫/读取点（ACTION_START
+     * 防重、stopIfNoTunnelWork、onDestroy 终态判定、网络回调 tunnelActive 判定、
+     * watchdog/测速门禁）一律读取它——不存在可变字段覆写模式，快照只按提交顺序
+     * 前进。null（尚未提交）等价 IDLE。
+     */
+    private String currentState() {
+        TunnelStateCommit.Commit current = tunnelStateCommit.currentCommit();
+        return current != null ? current.state : TunnelState.IDLE;
+    }
+
+    /**
+     * 不可变广播载荷捕获（评审 round 7 阻塞 2）：broadcastStatus 所需的全部字段在
+     * 提交时刻捕获——计数/RTT 等可变字段绝不在派发时混读；emitStatusOnly 与流量
+     * 刷新广播的计数/RTT 由调用方传实时值（刷新对象即计数本身）。
+     */
+    private TunnelStateCommit.BroadcastPayload currentBroadcastPayload() {
+        return new TunnelStateCommit.BroadcastPayload(connectedAtMs, cumulativeRx, cumulativeTx,
+                healthController.latencyMs(), tcpRetryRecommended, symmetricNatHelpRecommended,
+                selectedNetwork);
+    }
+
+    /**
+     * 调度有序派发（评审 round 6 阻塞 2 / round 7 阻塞 3）：drain 恒在主线程 Handler
+     * 执行——单线程保证物理广播/通知动作顺序 = 提交顺序；服务实例销毁后 Handler
+     * 消息仍执行，onDestroy/stopTunnel 的 STOPPED 广播与前景撤销可靠完成。drain
+     * 幂等（队列空即 no-op），多次调度无害；单个 drain 会把调度时刻已入队的提交
+     * 全部按序派发完。onDestroy/ACTION_START 亦可在主线程同步执行一次（保证退出/
+     * 新前台生命周期开始前派发完毕）。
+     */
+    private void scheduleStateCommitDrain() {
+        networkHandler.post(this::drainStateCommits);
+    }
+
+    /**
+     * 单线程有序派发器 drain 动作（评审 round 6 阻塞 2 / round 7 阻塞 2、3）：恒在
+     * 主线程执行——在提交锁外按提交顺序逐个取出提交，执行真实广播与提交自带的前台
+     * 通知动作（UPDATE/DISMISS_FOREGROUND/NOTIFY_AND_DETACH）。广播载荷只读不可变
+     * 快照；前台通知移除与派发通知同一条主线程串行路径——native 线程绝不调用
+     * stopForeground，通知绝不在 STOPPED 后「复活」。
+     */
+    private void drainStateCommits() {
+        drainStateCommits(null);
+    }
+
+    private void drainStateCommits(TunnelStateCommit.Commit through) {
+        TunnelStateCommit.Commit commit;
+        while ((commit = tunnelStateCommit.pollCommit()) != null) {
+            DiagLog.i(TAG, "state=" + commit.state + " msg=" + commit.message);
+            broadcastStatus(commit, commit.payload.rxBytes, commit.payload.txBytes,
+                    commit.payload.latencyMs);
+            switch (commit.notificationAction) {
+                case UPDATE:
+                    updateNotification(commit.state, commit.message, commit.peerIp);
+                    break;
+                case DISMISS_FOREGROUND:
+                    // 随 STOPPED 撤销前台通知：净效果与既往「先通知、stopForeground(true)
+                    // 移除」一致——STOPPED 通知绝不复活。
+                    stopForeground(true);
+                    break;
+                case NOTIFY_AND_DETACH:
+                    // 随 FAILED：更新通知内容并退下前台——通知保留，用户看到真实失败原因。
+                    updateNotification(commit.state, commit.message, commit.peerIp);
+                    stopForeground(false);
+                    break;
+                default:
+                    break;
+            }
+            if (commit == through) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * 流量刷新广播（评审 round 7 阻塞 2 / round 8 阻塞 2d）：统计刷新统一投递到主
+     * 线程同一派发点——主线程实时读取当前唯一状态快照并发送，绝不跨线程持旧快照
+     * 发送（避免后台线程拿快照后暂停、主线程先派发 STOPPED、恢复后仍发出旧
+     * CONNECTED）。状态/message 与载荷字段读取唯一当前状态快照——绝不越过终态再发
+     * 旧 CONNECTED、绝不读被覆写的可变字段；计数/RTT 为本次周期刷新的对象、实时读取。
+     */
+    private void broadcastTrafficRefresh() {
+        networkHandler.post(this::broadcastTrafficRefreshOnMain);
+    }
+
+    /**
+     * 主线程派发点（评审 round 9 阻塞 1）：先同步排空待派发队列（drainStateCommits），
+     * 使已提交状态按提交顺序先发出，绝不绕过队列直发当前快照——杜绝「回放/统计请求
+     * 先排队 → CONNECTED/STOPPED 随后登记且 drain 投其后 → 回放先读 STOPPED 广播、
+     * 随后 drain 再发队列旧 CONNECTED/STOPPED」造成的 stopped → connected → stopped
+     * 乱序。排空后再读唯一当前快照：统计刷新仅在仍为 CONNECTED（活动态）时发送，
+     * 终态（STOPPED/FAILED）不再刷新流量。
+     */
+    private void broadcastTrafficRefreshOnMain() {
+        drainStateCommits();
+        // 评审 round 10 阻塞 2：只读主线程最后已派发快照（lastDispatchedCommit），绝不读
+        // 「已登记未派发」的 currentCommit——空 drain 释放锁后 executor 登记 CONNECTED/
+        // STOPPED 时，回放/统计不会抢先发出 STOPPED（下一次 drain 再按队序发旧状态）。
+        TunnelStateCommit.Commit dispatched = tunnelStateCommit.lastDispatchedCommit();
+        if (dispatched == null || !TunnelState.CONNECTED.equals(dispatched.state)) {
+            return; // 尚未派发或已处终态：无流量可刷新。
+        }
+        broadcastStatus(dispatched, cumulativeRx, cumulativeTx, healthController.latencyMs());
+    }
+
+    /**
+     * 仅用唯一当前状态快照向外回放一次，不改任何内部状态（评审 round 7 阻塞 2 /
+     * round 8 阻塞 2d）：统一投递到主线程同一派发点——主线程实时读取当前唯一状态
+     * 快照并发送，绝不跨线程持旧快照发送（避免后台线程拿快照后暂停、主线程先派发
+     * STOPPED、恢复后仍发出旧 CONNECTED）。用于响应 ACTION_QUERY（Activity 配置变更
+     * 后回查），避免 emit 改状态引发递归。绝不读可变字段——当前快照已处终态
+     * （STOPPED/FAILED）时绝不越过终态再发旧 CONNECTED；计数/RTT 传实时值。
+     */
+    private void emitStatusOnly() {
+        networkHandler.post(this::emitStatusOnlyOnMain);
+    }
+
+    /**
+     * 主线程派发点（评审 round 9 阻塞 1）：先同步排空待派发队列（drainStateCommits），
+     * 使已提交状态按提交顺序先发出，绝不绕过队列直发当前快照（杜绝 stopped →
+     * connected → stopped 乱序）；排空后再实时读取唯一当前状态快照回放一次——读取的
+     * 是排空后的最新快照，绝不越过待派发队列发出旧状态。
+     */
+    private void emitStatusOnlyOnMain() {
+        drainStateCommits();
+        // 评审 round 10 阻塞 2：只读主线程最后已派发快照（lastDispatchedCommit），绝不读
+        // 「已登记未派发」的 currentCommit——杜绝空 drain 与读快照之间被 executor 插入
+        // CONNECTED/STOPPED 而抢先发出 STOPPED 的 stopped → connected → stopped 乱序。
+        TunnelStateCommit.Commit dispatched = tunnelStateCommit.lastDispatchedCommit();
+        if (dispatched == null) {
+            return; // 尚未派发：无状态可回放。
+        }
+        broadcastStatus(dispatched, cumulativeRx, cumulativeTx, healthController.latencyMs());
+    }
+
+    /**
+     * 状态广播（评审 round 7 阻塞 2）：state/message/IP/LAN/载荷字段全部读取不可变
+     * 提交快照——队列条目与直接回放绝不混读可变字段（旧条目绝不混入后续状态字段）。
+     * 计数/RTT 由调用方传入：drain 传快照值；emitStatusOnly/流量刷新传实时值。
+     */
+    private void broadcastStatus(TunnelStateCommit.Commit commit, long rxBytes, long txBytes,
+                                 long latencyMs) {
         Intent update = new Intent(ACTION_STATUS);
         update.setPackage(getPackageName());
-        update.putExtra(EXTRA_STATE, state);
-        update.putExtra(EXTRA_MESSAGE, message);
-        update.putExtra(EXTRA_TCP_RETRY, tcpRetryRecommended);
-        update.putExtra(EXTRA_SYMMETRIC_NAT_HELP, symmetricNatHelpRecommended);
-        update.putExtra(EXTRA_NETWORK, selectedNetwork);
-        update.putExtra(EXTRA_VIRTUAL_IP, myVirtualIp);
-        update.putExtra(EXTRA_PEER_VIRTUAL_IP, peerVirtualIp);
-        update.putExtra(EXTRA_EXPOSED_LAN, exposedLan);
-        update.putExtra(EXTRA_CONNECTED_AT, connectedAtMs);
-        update.putExtra(EXTRA_RX_BYTES, cumulativeRx);
-        update.putExtra(EXTRA_TX_BYTES, cumulativeTx);
-        update.putExtra(EXTRA_LATENCY_MS, tunnelLatencyMs);
+        update.putExtra(EXTRA_STATE, commit.state);
+        update.putExtra(EXTRA_MESSAGE, commit.message);
+        update.putExtra(EXTRA_TCP_RETRY, commit.payload.tcpRetryRecommended);
+        update.putExtra(EXTRA_SYMMETRIC_NAT_HELP, commit.payload.symmetricNatHelpRecommended);
+        update.putExtra(EXTRA_NETWORK, commit.payload.selectedNetwork);
+        update.putExtra(EXTRA_VIRTUAL_IP, commit.virtualIp);
+        update.putExtra(EXTRA_PEER_VIRTUAL_IP, commit.peerIp);
+        update.putExtra(EXTRA_EXPOSED_LAN, commit.lan);
+        update.putExtra(EXTRA_CONNECTED_AT, commit.payload.connectedAtMs);
+        update.putExtra(EXTRA_RX_BYTES, rxBytes);
+        update.putExtra(EXTRA_TX_BYTES, txBytes);
+        update.putExtra(EXTRA_LATENCY_MS, latencyMs);
         sendBroadcast(update, InternalBroadcasts.PERMISSION);
     }
 
@@ -2052,12 +2591,13 @@ public final class WgvpnService extends VpnService {
                 .build();
     }
 
-    private void updateNotification(String state, String message) {
+    private void updateNotification(String state, String message, String peerIp) {
         NotificationManager manager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (manager == null) return;
         String title;
         if (TunnelState.CONNECTED.equals(state)) {
-            title = "隧道已建立 · " + peerVirtualIp;
+            // 评审 round 7 阻塞 2：对端地址读取不可变提交快照（绝不读可变字段）。
+            title = "隧道已建立 · " + peerIp;
         } else if (TunnelState.FAILED.equals(state)) {
             title = "隧道建立失败";
         } else if (TunnelState.STOPPED.equals(state)) {

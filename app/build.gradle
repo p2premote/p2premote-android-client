@@ -56,7 +56,8 @@ tasks.register("unitTestCoverage", JacocoReport) {
 // Per-class policy targets supplement, rather than replace, the full application report.
 def corePolicyClasses = ["SignalTransport", "NetworkRecoveryPolicy", "HealthFrameCodec",
         "TraversalRoundError", "AppException", "ClientVersionPolicy", "PasswordValidator",
-        "VerificationCodeValidator", "TraversalPolicy"]
+        "VerificationCodeValidator", "TraversalPolicy", "HealthPortNegotiation", "TunFdHandoff",
+        "HealthSessionController", "TunnelConnectEligibility", "StopClaimGate", "TunnelStateCommit"]
 tasks.register("corePolicyCoverage", JacocoReport) {
     dependsOn "testDebugUnitTest"
     executionData fileTree(layout.buildDirectory).include("jacoco/testDebugUnitTest.exec")

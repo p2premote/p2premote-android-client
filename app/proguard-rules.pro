@@ -5,7 +5,7 @@
 # 以下 keep 规则保护所有 gomobile 绑定类与 go runtime。
 
 # ============ gomobile 生成包 ============
-# libwgmobile.* —— wireguard-go userspace 绑定（WgStart / WgAddPeer 等）
+# libwgmobile.* —— wireguard-go userspace 绑定（WgStartWithBorrowedTunFd / WgAddPeer 等）
 -keep class libwgmobile.** { *; }
 # go runtime / go.Seq 序列化层
 -keep class go.** { *; }

@@ -25,7 +25,7 @@ Android 客户端仅能发起连接：可以连接桌面设备，不能接收其
 
 `libwgmobile.aar` 通过 gomobile 绑定 wireguard-go 用户态实现。AAR 不存入仓库，需要自行构建。
 
-`libwgmobile` 提供 WgStart、WgAddPeer、WgRemovePeer 和 WgStop。源码位于 `p2premote-wg-ffi/mobile/libwgmobile`。
+`libwgmobile` 提供 WgStartWithBorrowedTunFd、WgAddPeer、WgRemovePeer 和 WgStop。源码位于 `p2premote-wg-ffi/mobile/libwgmobile`。
 
 ### 应用层
 

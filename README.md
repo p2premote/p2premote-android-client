@@ -33,7 +33,7 @@ Wi-Fi state and multicast permissions; no additional user configuration is neede
 
 `libwgmobile.aar` uses gomobile bindings for the wireguard-go userspace implementation. The AAR is not checked into the repository and must be built locally.
 
-`libwgmobile` provides WgStart, WgAddPeer, WgRemovePeer, and WgStop. Its source is in `p2premote-wg-ffi/mobile/libwgmobile`.
+`libwgmobile` provides WgStartWithBorrowedTunFd, WgAddPeer, WgRemovePeer, and WgStop. Its source is in `p2premote-wg-ffi/mobile/libwgmobile`.
 
 ### Application Layer
 
