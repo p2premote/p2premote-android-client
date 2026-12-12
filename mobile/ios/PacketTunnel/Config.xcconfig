@@ -1,0 +1,21 @@
+#include "../Flutter/Generated.xcconfig"
+PRODUCT_BUNDLE_IDENTIFIER = top.p2premote.mobile.PacketTunnel
+PRODUCT_NAME = PacketTunnel
+SWIFT_VERSION = 5.0
+IPHONEOS_DEPLOYMENT_TARGET = 15.0
+TARGETED_DEVICE_FAMILY = 1,2
+SKIP_INSTALL = YES
+APPLICATION_EXTENSION_API_ONLY = YES
+ENABLE_BITCODE = NO
+CLANG_ENABLE_MODULES = YES
+CODE_SIGN_STYLE = Automatic
+CODE_SIGN_ENTITLEMENTS = PacketTunnel/PacketTunnel.entitlements
+CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*] =
+INFOPLIST_FILE = PacketTunnel/Info.plist
+SWIFT_OBJC_BRIDGING_HEADER = PacketTunnel/PacketTunnel-Bridging-Header.h
+HEADER_SEARCH_PATHS = $(inherited) $(SRCROOT)/Native/iphoneos/arm64
+LIBRARY_SEARCH_PATHS = $(inherited) $(SRCROOT)/Native/iphoneos/arm64
+OTHER_LDFLAGS[sdk=iphoneos*] = $(inherited) -lp2premote_mobile_ios -lwgios -lresolv -framework Security -framework SystemConfiguration
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks @executable_path/../../Frameworks
+CURRENT_PROJECT_VERSION = $(FLUTTER_BUILD_NUMBER)
+MARKETING_VERSION = $(FLUTTER_BUILD_NAME)

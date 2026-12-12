@@ -10,6 +10,7 @@ signing.properties
 *.jks
 *.p12
 riperf3-native/target/
+ios-native/target/
 app/src/main/jniLibs/**/*.so
 .idea/
 

@@ -69,19 +69,23 @@ if (-not (Test-Path -LiteralPath $env:ANDROID_HOME -PathType Container)) {
 
 Write-Host "Building Android client version $buildVersion ($Configuration)"
 
-Push-Location $projectRoot
+Push-Location (Join-Path $projectRoot 'mobile')
 try {
-    # Windows 用 gradlew.bat，Linux/macOS（CI 的 pwsh）用 ./gradlew；
-    # gradle preBuild 会按宿主 OS 自动选择 ps1/sh 的 native 构建脚本
-    $isWindowsHost = $IsWindows -or $env:OS -eq 'Windows_NT'
-    $gradleWrapper = if ($isWindowsHost) { '.\gradlew.bat' } else { './gradlew' }
-    & $gradleWrapper "assemble$Configuration" --no-daemon "-Pp2premoteClientVersion=$buildVersion"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Gradle build failed with exit code $LASTEXITCODE"
-    }
+    & flutter pub get
+    if ($LASTEXITCODE -ne 0) { throw 'Flutter dependency resolution failed' }
+    Push-Location android
+    try {
+        # Gradle preBuild 按宿主系统选择原生构建脚本。
+        $isWindowsHost = $IsWindows -or $env:OS -eq 'Windows_NT'
+        $gradleWrapper = if ($isWindowsHost) { '.\gradlew.bat' } else { './gradlew' }
+        & $gradleWrapper "assemble$Configuration" --no-daemon "-Pp2premoteClientVersion=$buildVersion" "-Ptarget-platform=android-arm64,android-x64"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Gradle build failed with exit code $LASTEXITCODE"
+        }
+    } finally { Pop-Location }
 
     $configurationDirectory = $Configuration.ToLowerInvariant()
-    $apkDirectory = Join-Path $projectRoot "app/build/outputs/apk/$configurationDirectory"
+    $apkDirectory = Join-Path $projectRoot "mobile/build/app/outputs/apk/$configurationDirectory"
     $sourceApkName = switch ($Configuration) {
         'Debug' { 'app-debug.apk' }
         'Release' { 'app-release.apk' }

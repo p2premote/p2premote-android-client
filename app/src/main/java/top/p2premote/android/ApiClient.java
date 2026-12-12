@@ -160,7 +160,7 @@ final class ApiClient {
             throw new AppException(ErrorCodes.ConnectionAuthorizeInvalidRequest, "目标设备缺少 UUID");
         }
         if (!target.canAcceptP2P()) {
-            throw new AppException(ErrorCodes.ConnectionAuthorizeInvalidRequest, "Android 设备不能作为连接目标");
+            throw new AppException(ErrorCodes.ConnectionAuthorizeInvalidRequest, "手机设备不能作为连接目标");
         }
 
         JSONObject req = new JSONObject();

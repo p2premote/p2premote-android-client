@@ -174,7 +174,7 @@ public final class PresenceService extends Service {
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
         // contentIntent：点击通知跳转到 App 主界面（MainActivity）。
-        Intent openApp = new Intent(this, MainActivity.class);
+        Intent openApp = getPackageManager().getLaunchIntentForPackage(getPackageName());
         openApp.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {

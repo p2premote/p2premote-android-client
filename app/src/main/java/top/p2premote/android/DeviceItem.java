@@ -62,7 +62,7 @@ final class DeviceItem {
     }
 
     boolean canAcceptP2P() {
-        return !"android".equalsIgnoreCase(type.trim());
+        return !"android".equalsIgnoreCase(type.trim()) && !"ios".equalsIgnoreCase(type.trim());
     }
 
     /** 返回带服务端下发 remote_access 信息的副本（字段为 final，用于 p2p/open 后修正）。 */
