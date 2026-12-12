@@ -23,7 +23,7 @@ import NetworkExtension
 }
 
 @MainActor
-final class IOSMobileClient: NSObject, FlutterStreamHandler {
+final class IOSMobileClient: NSObject, @preconcurrency FlutterStreamHandler {
   private weak var controller: UIViewController?
   private let api = MobileAPI()
   private var sink: FlutterEventSink?
