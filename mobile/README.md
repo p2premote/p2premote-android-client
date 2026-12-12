@@ -61,7 +61,7 @@ iOS 本地构建号默认为 `1`。CI 根据运行序号生成三段式构建号
 
 ## GitHub Actions 验证
 
-在 `build` 工作流的手动触发页面填写三段式版本号，`platform` 选择 `ios`。iOS job 在 `macos-15` runner 上执行 Rust、Go 和 Flutter 测试、模拟器构建及 Swift 单元测试，安装并启动应用，然后执行真机目标的无签名编译。
+在 `build` 工作流的手动触发页面填写三段式版本号，`platform` 选择 `ios`。模拟器和真机两个 job 在 `macos-15` runner 上分别运行：模拟器侧执行 Flutter 检查、构建、应用启动和 Swift 单元测试；真机侧执行 Rust、Go 测试及 VPN 扩展的无签名编译。
 
 只检查真机 VPN 扩展编译时，`platform` 选择 `ios-device`。
 
@@ -77,9 +77,13 @@ VPN 数据面需要在 iPhone 或 iPad 上验收，包括建链、审批、虚�
 
 Windows 主机上的 Go 包接口测试通过 2 个，Rust 信令、连接顺序和端口协商测试通过 4 个。iOS Swift 源码通过语法检查，Xcode 工程和配置文件通过格式检查。
 
+iOS 使用 GitHub Actions 验证，runner 为 macOS 15，Xcode 版本为 16.4：
+
+- [模拟器验证](https://github.com/p2premote/p2premote-android-client/actions/runs/48952204852)：`iOS simulator` job 通过。Flutter 静态分析、6 个 Flutter 测试、模拟器构建、应用安装和启动、1 个 Swift 单元测试均通过。启动截图显示登录页面。
+- [真机目标编译](https://github.com/p2premote/p2premote-android-client/actions/runs/48954362195)：`iOS device` job 通过。4 个 Rust 测试、Go 接口测试及 release 无签名构建成功，包含 Rust、Go 静态库和 Swift Packet Tunnel 扩展。
+
 ## 已知限制
 
-- iOS 完整编译和模拟器运行结果以 GitHub Actions 的 iOS job 为准。
 - Android 尚未完成手机真机验收。iOS 尚未完成设备签名、VPN 连通性和资源占用验收。
 - iOS 自动恢复、审批、后台运行和测速协议互通仍需真机验收。
 - 服务端需要支持 `ios` 版本策略及仅发起端限制。对应 Go、Rust 和管理页面的源码修改尚未部署。
