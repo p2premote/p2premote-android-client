@@ -328,6 +328,7 @@ jobs:
         timeout-minutes: 3
         working-directory: mobile
         run: |
+          set -x
           xcrun simctl terminate "$IOS_SIMULATOR_ID" top.p2premote.mobile 2>/dev/null || true
           xcrun simctl install "$IOS_SIMULATOR_ID" build/ios/iphonesimulator/Runner.app
           launched="$(xcrun simctl launch "$IOS_SIMULATOR_ID" top.p2premote.mobile)"
@@ -354,7 +355,15 @@ jobs:
           set -o pipefail
           mkdir -p ../artifacts
           flutter pub get
-          flutter build ios --release --no-codesign --build-name "$MOBILE_BUILD_NAME" --build-number "$MOBILE_BUILD_NUMBER" 2>&1 | tee ../artifacts/ios-device-build.log
+          flutter build ios --release --no-codesign --verbose --build-name "$MOBILE_BUILD_NAME" --build-number "$MOBILE_BUILD_NUMBER" 2>&1 | tee ../artifacts/ios-device-build.log
+      - name: Collect simulator failure diagnostics
+        if: failure() && matrix.target == 'simulator' && env.IOS_SIMULATOR_ID != ''
+        timeout-minutes: 2
+        run: |
+          mkdir -p artifacts
+          cp "$HOME"/Library/Logs/DiagnosticReports/Runner* artifacts/ 2>/dev/null || true
+          xcrun simctl spawn "$IOS_SIMULATOR_ID" log show --last 3m --style compact \
+            --predicate 'process == "Runner" OR process == "installd" OR process == "SpringBoard"' > artifacts/ios-simulator-system.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
