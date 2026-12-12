@@ -246,10 +246,14 @@ jobs:
           if-no-files-found: error
 
   ios:
-    name: iOS simulator + unsigned device build
+    name: iOS ${{ matrix.target }}
     if: github.event_name != 'workflow_dispatch' || inputs.platform != 'android'
     runs-on: macos-15
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [simulator, device]
     steps:
       - uses: actions/checkout@v4
       - name: Report Apple toolchain
@@ -270,11 +274,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
+        if: matrix.target == 'device'
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26'
           cache-dependency-path: ios-wg/go.sum
+        if: matrix.target == 'device'
       - name: Test native mobile adapters
+        if: matrix.target == 'device'
         run: |
           cargo test --locked --manifest-path ios-native/Cargo.toml --lib
           cd ios-wg
@@ -294,19 +301,64 @@ jobs:
           echo "MOBILE_BUILD_NAME=$version" >> "$GITHUB_ENV"
           ios_ci_run="$GITHUB_RUN_NUMBER"
           echo "MOBILE_BUILD_NUMBER=$((ios_ci_run / 10000 + 1)).$((ios_ci_run / 100 % 100)).$((ios_ci_run % 100))" >> "$GITHUB_ENV"
-      - name: Build and launch iOS simulator app
+      - name: Check Flutter mobile UI
+        if: matrix.target == 'simulator'
+        working-directory: mobile
         run: |
-          export IOS_SIMULATOR_ID="$(xcrun simctl list devices available --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for runtime,devices in d["devices"].items() if ".iOS-" in runtime for x in devices if x["name"].startswith("iPhone") and x["isAvailable"]))')"
-          bash scripts/test-ios-simulator.sh
-      - name: Build device VPN extension without signing
+          flutter pub get
+          flutter analyze
+          flutter test
+      - name: Build iOS simulator app
+        if: matrix.target == 'simulator'
         working-directory: mobile
         run: |
           set -o pipefail
+          mkdir -p ../artifacts
+          flutter build ios --simulator --debug --build-name "$MOBILE_BUILD_NAME" --build-number "$MOBILE_BUILD_NUMBER" 2>&1 | tee ../artifacts/ios-simulator-build.log
+      - name: Boot iOS simulator
+        if: matrix.target == 'simulator'
+        timeout-minutes: 5
+        run: |
+          device="$(xcrun simctl list devices available --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for runtime,devices in d["devices"].items() if ".iOS-" in runtime for x in devices if x["name"].startswith("iPhone") and x["isAvailable"]))')"
+          echo "IOS_SIMULATOR_ID=$device" >> "$GITHUB_ENV"
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device" -b
+      - name: Launch iOS simulator app
+        if: matrix.target == 'simulator'
+        timeout-minutes: 3
+        working-directory: mobile
+        run: |
+          xcrun simctl terminate "$IOS_SIMULATOR_ID" top.p2premote.mobile 2>/dev/null || true
+          xcrun simctl install "$IOS_SIMULATOR_ID" build/ios/iphonesimulator/Runner.app
+          launched="$(xcrun simctl launch "$IOS_SIMULATOR_ID" top.p2premote.mobile)"
+          pid="${launched##*: }"
+          sleep 3
+          kill -0 "$pid"
+          xcrun simctl io "$IOS_SIMULATOR_ID" screenshot ../artifacts/ios-simulator.png
+          tar -czf ../artifacts/p2pRemote-ios-simulator.tar.gz -C build/ios/iphonesimulator Runner.app
+      - name: Run Swift unit tests
+        if: matrix.target == 'simulator'
+        timeout-minutes: 10
+        working-directory: mobile
+        run: |
+          set -o pipefail
+          xcodebuild -project ios/Runner.xcodeproj -scheme Runner -configuration Debug \
+            -destination "platform=iOS Simulator,id=$IOS_SIMULATOR_ID,arch=$(uname -m)" -parallel-testing-enabled NO \
+            -test-timeouts-enabled YES -maximum-test-execution-time-allowance 180 \
+            -resultBundlePath ../artifacts/ios-tests.xcresult \
+            test 2>&1 | tee ../artifacts/ios-tests.log
+      - name: Build device VPN extension without signing
+        if: matrix.target == 'device'
+        working-directory: mobile
+        run: |
+          set -o pipefail
+          mkdir -p ../artifacts
+          flutter pub get
           flutter build ios --release --no-codesign --build-name "$MOBILE_BUILD_NAME" --build-number "$MOBILE_BUILD_NUMBER" 2>&1 | tee ../artifacts/ios-device-build.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ios-validation
+          name: ios-${{ matrix.target }}-validation
           path: artifacts/
           if-no-files-found: warn
 

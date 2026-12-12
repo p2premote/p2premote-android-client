@@ -63,7 +63,7 @@ iOS 本地构建号默认为 `1`。CI 根据运行序号生成三段式构建号
 
 在 `build` 工作流的手动触发页面填写三段式版本号，`platform` 选择 `ios`。iOS job 在 `macos-15` runner 上执行 Rust、Go 和 Flutter 测试、模拟器构建及 Swift 单元测试，安装并启动应用，然后执行真机目标的无签名编译。
 
-`ios-validation` 产物包含模拟器应用 `p2pRemote-ios-simulator.tar.gz`、启动截图 `ios-simulator.png`、Xcode 测试结果 `ios-tests.xcresult` 和构建日志。失败时也保留已生成的日志和报告。
+`ios-simulator-validation` 产物包含模拟器应用 `p2pRemote-ios-simulator.tar.gz`、启动截图 `ios-simulator.png`、Xcode 测试结果 `ios-tests.xcresult` 和构建日志。`ios-device-validation` 保存真机目标的编译日志。失败时也保留已生成的日志和报告。
 
 模拟器验收包括启动、登录、注册和找回密码、设备刷新、本机别名、连接设置、版本提示，以及退出后重新登录。真实账号测试应使用测试账号。
 
