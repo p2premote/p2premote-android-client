@@ -86,7 +86,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let hex = publicBytes.map { String(format: "%02x", $0) }.joined()
                 let allowed = ([peerIP + "/32"] + networks).map { "allowed_ip=\($0)\n" }.joined()
                 let config = "private_key=\(keypair["private_key"] ?? "")\nlisten_port=51820\nreplace_peers=true\npublic_key=\(hex)\nendpoint=127.0.0.1:\(result["local_forward_port"] ?? 0)\nreplace_allowed_ips=true\n\(allowed)persistent_keepalive_interval=25\n"
-                let error = config.withCString { c in p2p_wg_start(c, { context, packet, length in
+                let error = config.withCString { c in p2p_wg_start(UnsafeMutablePointer(mutating: c), { context, packet, length in
                     guard let packet = packet, length > 0 else { return }
                     let provider = Unmanaged<PacketTunnelProvider>.fromOpaque(UnsafeRawPointer(bitPattern: context)!).takeUnretainedValue()
                     provider.packetFlow.writePackets([Data(bytes: packet, count: Int(length))], withProtocols: [NSNumber(value: AF_INET)])
@@ -155,7 +155,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard current(expected) else { return }
         packetFlow.readPackets { [weak self] packets, _ in
             guard let self = self, self.current(expected) else { return }
-            for packet in packets { packet.withUnsafeBytes { _ = p2p_wg_inject($0.baseAddress, Int32($0.count)) } }
+            for packet in packets { packet.withUnsafeBytes { _ = p2p_wg_inject(UnsafeMutableRawPointer(mutating: $0.baseAddress), Int32($0.count)) } }
             self.readPackets(expected)
         }
     }

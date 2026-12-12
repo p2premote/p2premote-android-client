@@ -259,7 +259,7 @@ jobs:
       - name: Report Apple toolchain
         run: |
           xcodebuild -version
-          xcrun simctl list runtimes
+          xcrun --sdk iphoneos --show-sdk-version
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/p2premote-punch-rs
@@ -275,6 +275,10 @@ jobs:
         with:
           targets: aarch64-apple-ios
         if: matrix.target == 'device'
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.target == 'device'
+        with:
+          workspaces: ios-native
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26'
