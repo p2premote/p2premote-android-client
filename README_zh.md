@@ -1,8 +1,10 @@
-# p2pRemote Android 客户端
+# p2pRemote 手机客户端
 
 [English](README.md) | 简体中文
 
-p2pRemote Android 客户端基于 wgvpn 架构，通过 Android `VpnService` 创建虚拟网卡。客户端运行用户态 WireGuard，通过 gonc 加密 UDP 数据面传输数据，建立与桌面端一致的三层 VPN 隧道。
+p2pRemote 手机客户端在独立仓库中开发。Android 和 iOS 共用 `mobile/` 下的 Flutter 界面，功能以原 Android 客户端为基线。
+
+Android 通过 `VpnService` 创建虚拟网卡。iOS 使用 `NEPacketTunnelProvider` 扩展。两端运行用户态 WireGuard，并通过 gonc 传输数据。构建方法、验证结果和 iOS 开发限制见 [手机端说明](mobile/README.md)。
 
 Android 客户端仅能发起连接：可以连接桌面设备，不能接收其他设备发起的连接。
 
@@ -30,12 +32,17 @@ Android 客户端仅能发起连接：可以连接桌面设备，不能接收其
 ### 应用层
 
 - `WgvpnService`：结合 VpnService 和 ForegroundService，执行主动连接的 9 步流程，负责断开连接时的清理、protect 回调和状态广播。
-- `MainActivity`：处理 VPN 授权、显示虚拟 IP，并管理隧道状态机。
+- `mobile/lib/`：账号、设备、连接和个人设置界面。
+- `MobileActivity`：Flutter 与 Android 账号、VPN 授权及原生服务之间的桥接。
+- `ios-native/`：iOS P2P 信令、打洞和测速接口。
+- `ios-wg/`：WireGuard 与 iOS `NEPacketTunnelFlow` 的包收发接口。
 
 ## 系统要求
 
 - 最低版本：minSdk 29（Android 10）。系统原生支持 TLS 1.3，无需 Conscrypt 兼容层。
 - 支持的 ABI：arm64-v8a 和 x86_64。
+- iOS 开发目标：iOS 15 及以上，iPhone 和 iPad。
+- Flutter 3.19.6、JDK 17、Go 1.26 和 Rust stable。
 
 ## 构建
 
@@ -43,7 +50,7 @@ Android 客户端仅能发起连接：可以连接桌面设备，不能接收其
 
 首次构建 APK 前，必须先生成 `libwgmobile.aar`。该文件体积较大，且需随 wireguard-go 的变更重新生成，因此不存入仓库。
 
-将源码仓库 [p2premote-wg-ffi](https://github.com/p2premote/p2premote-wg-ffi) 检出到与本仓库同级的目录。构建需要 Go 1.25+、gomobile 和 Android NDK，并需配置 `ANDROID_HOME`。具体要求见构建脚本头部说明。
+将源码仓库 [p2premote-wg-ffi](https://github.com/p2premote/p2premote-wg-ffi) 检出到与本仓库同级的目录。构建需要 Go 1.26+、gomobile 和 Android NDK，并需配置 `ANDROID_HOME`。具体要求见构建脚本头部说明。
 
 从本仓库根目录执行以下命令，用 gomobile 构建 AAR，并复制到应用依赖目录：
 
@@ -62,7 +69,9 @@ cp libwgmobile.aar ../p2premote-android-client/app/libs/libwgmobile.aar
 
 ```bash
 cd p2premote-android-client
-./gradlew assembleDebug
+cd mobile
+flutter pub get
+flutter build apk --debug --target-platform android-arm64,android-x64
 ```
 
 ## 运行
@@ -70,8 +79,8 @@ cd p2premote-android-client
 从本仓库根目录安装并启动应用：
 
 ```bash
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n top.p2premote.android/.MainActivity
+adb install -r mobile/build/app/outputs/flutter-apk/app-debug.apk
+adb shell am start -n top.p2premote.android/.MobileActivity
 ```
 
 ## CI 与发布

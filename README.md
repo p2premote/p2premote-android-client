@@ -1,8 +1,8 @@
-# p2pRemote Android Client
+# p2pRemote Mobile Client
 
 English | [简体中文](README_zh.md)
 
-The p2pRemote Android client uses the wgvpn architecture and creates a virtual network interface through Android's `VpnService`. It runs userspace WireGuard and carries traffic over the gonc encrypted UDP data plane, providing the same layer-3 VPN tunnel as the desktop client.
+The mobile client has its own repository. Android and iOS share the Flutter UI in `mobile/`, using the original Android client's feature set. Android retains its existing `VpnService`, Rust JNI and WireGuard backend. iOS uses a packet tunnel extension, a Rust P2P adapter and a Go WireGuard packet interface. See [mobile build and validation notes](mobile/README.md) for platform status and test requirements.
 
 The Android client can only initiate connections. It can connect to desktop devices but cannot accept connections from other devices.
 
@@ -38,7 +38,8 @@ Wi-Fi state and multicast permissions; no additional user configuration is neede
 ### Application Layer
 
 - `WgvpnService`: combines VpnService and ForegroundService to run the 9-step outgoing connection flow. It also handles cleanup on disconnect, protect callbacks, and state broadcasts.
-- `MainActivity`: handles VPN authorization, displays the virtual IP address, and manages the tunnel state machine.
+- `mobile/lib/`: account, device, connection and profile screens.
+- `MobileActivity`: Flutter bridge for Android account operations, VPN authorization and service events.
 
 ## System Requirements
 
@@ -51,7 +52,7 @@ Wi-Fi state and multicast permissions; no additional user configuration is neede
 
 Before building the APK for the first time, you must generate `libwgmobile.aar`. The file is large and needs to be regenerated when wireguard-go changes, so it is not checked into the repository.
 
-Check out [p2premote-wg-ffi](https://github.com/p2premote/p2premote-wg-ffi) alongside this repository. Building requires Go 1.25+, gomobile, and the Android NDK, with `ANDROID_HOME` configured. See the build script's header comments for details.
+Check out [p2premote-wg-ffi](https://github.com/p2premote/p2premote-wg-ffi) alongside this repository. Building requires Go 1.26+, gomobile, and the Android NDK, with `ANDROID_HOME` configured. See the build script's header comments for details.
 
 From this repository's root directory, run these commands to build the AAR with gomobile and copy it into the application's dependency directory:
 
@@ -70,7 +71,9 @@ From the parent directory containing these repositories, run:
 
 ```bash
 cd p2premote-android-client
-./gradlew assembleDebug
+cd mobile
+flutter pub get
+flutter build apk --debug --target-platform android-arm64,android-x64
 ```
 
 ## Running
@@ -78,8 +81,8 @@ cd p2premote-android-client
 From this repository's root directory, install and launch the application:
 
 ```bash
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n top.p2premote.android/.MainActivity
+adb install -r mobile/build/app/outputs/flutter-apk/app-debug.apk
+adb shell am start -n top.p2premote.android/.MobileActivity
 ```
 
 ## CI and Releases

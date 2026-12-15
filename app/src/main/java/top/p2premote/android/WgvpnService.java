@@ -182,6 +182,7 @@ public final class WgvpnService extends VpnService {
     /** 非 native 控制任务不能堵住断链清理队列（测速最长可等待 30 秒）。 */
     private final ExecutorService controlExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService attemptCleanupExecutor = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.ConcurrentLinkedQueue<HealthSessionController.Session> pendingPeerStops = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private ApiClient apiClient;
     private SessionStore sessionStore;
 
@@ -1771,6 +1772,10 @@ public final class WgvpnService extends VpnService {
                         JSONObject pong = new JSONObject(new String(
                                 pongBytes, java.nio.charset.StandardCharsets.UTF_8));
                         String messageType = pong.optString("t", "");
+                        if ("Stop".equals(messageType)) {
+                            enqueueStopTunnel("对端已断开连接", session);
+                            return;
+                        }
                         if ("SpeedTestRequest".equals(messageType)) {
                             JSONObject requestContent = pong.optJSONObject("c");
                             long requestId = requestContent == null
@@ -1965,7 +1970,7 @@ public final class WgvpnService extends VpnService {
                               SpeedTestRequest request, HealthSessionController.Session session) {
         try {
             // 测速目标地址取会话不可变快照（评审 round 3 阻塞 1）；48084 测速端口不变。
-            request.resultJson = performSpeedTest(in, out, session.peerVirtualIp).toString();
+            request.resultJson = performSpeedTest(in, out, session).toString();
         } catch (Exception e) {
             request.error = e.getMessage() == null ? "测速失败" : e.getMessage();
         } finally {
@@ -1985,7 +1990,7 @@ public final class WgvpnService extends VpnService {
         }
         try {
             // 测速目标地址取会话不可变快照（评审 round 3 阻塞 1）；48084 测速端口不变。
-            JSONObject content = performSpeedTest(in, out, session.peerVirtualIp).put("request_id", requestId);
+            JSONObject content = performSpeedTest(in, out, session).put("request_id", requestId);
             HealthFrameCodec.write(out, new JSONObject()
                     .put("t", "SpeedTestResult")
                     .put("c", content)
@@ -2001,14 +2006,14 @@ public final class WgvpnService extends VpnService {
 
     private JSONObject performSpeedTest(java.io.DataInputStream in,
                                         java.io.DataOutputStream out,
-                                        String targetAddress) throws Exception {
+                                        HealthSessionController.Session session) throws Exception {
         long totalLatencyMs = 0;
         for (int i = 0; i < SPEED_TEST_PING_COUNT; i++) {
             long nonce = System.nanoTime();
             long startedAt = System.nanoTime();
             HealthFrameCodec.write(out,
                     "{\"t\":\"SpeedPing\",\"c\":{\"nonce\":" + nonce + "}}");
-            JSONObject pong = readSpeedControlMessage(in, out);
+            JSONObject pong = readSpeedControlMessage(in, out, session);
             JSONObject content = pong.optJSONObject("c");
             if (!"SpeedPong".equals(pong.optString("t", "")) || content == null
                     || content.optLong("nonce", Long.MIN_VALUE) != nonce) {
@@ -2016,8 +2021,8 @@ public final class WgvpnService extends VpnService {
             }
             totalLatencyMs += TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
         }
-        double uploadMbps = runSpeedTestDirection(in, out, false, targetAddress);
-        double downloadMbps = runSpeedTestDirection(in, out, true, targetAddress);
+        double uploadMbps = runSpeedTestDirection(in, out, false, session);
+        double downloadMbps = runSpeedTestDirection(in, out, true, session);
         return new JSONObject()
                 .put("latency_ms", totalLatencyMs / (double) SPEED_TEST_PING_COUNT)
                 .put("upload_mbps", uploadMbps)
@@ -2026,25 +2031,30 @@ public final class WgvpnService extends VpnService {
 
     /** 单方向测速前都重新启动一次对端 one-off riperf3 server，对齐桌面端。 */
     private double runSpeedTestDirection(java.io.DataInputStream in, java.io.DataOutputStream out,
-                                         boolean reverse, String targetAddress) throws Exception {
+                                         boolean reverse, HealthSessionController.Session session) throws Exception {
         HealthFrameCodec.write(out, "{\"t\":\"SpeedStart\"}");
-        JSONObject ready = readSpeedControlMessage(in, out);
+        JSONObject ready = readSpeedControlMessage(in, out, session);
         if (!"SpeedReady".equals(ready.optString("t", ""))) {
             throw new java.io.IOException("对端未准备测速：" + ready);
         }
         // 目标地址来自会话不可变快照参数（评审 round 3 阻塞 1）；SPEED_TEST_PORT（48084）不变。
         JSONObject nativeResult = new JSONObject(Riperf3Native.runClient(
-                targetAddress, SPEED_TEST_PORT, SPEED_TEST_DURATION_SEC, reverse));
+                session.peerVirtualIp, SPEED_TEST_PORT, SPEED_TEST_DURATION_SEC, reverse));
         double mbps = nativeResult.optDouble("mbps", -1);
         if (mbps < 0) throw new java.io.IOException("测速结果缺少吞吐数据");
         return mbps;
     }
 
-    private static JSONObject readSpeedControlMessage(java.io.DataInputStream in,
-                                                      java.io.DataOutputStream out) throws Exception {
+    private JSONObject readSpeedControlMessage(java.io.DataInputStream in,
+                                              java.io.DataOutputStream out,
+                                              HealthSessionController.Session session) throws Exception {
         while (true) {
             JSONObject message = new JSONObject(new String(
                     HealthFrameCodec.read(in), java.nio.charset.StandardCharsets.UTF_8));
+            if ("Stop".equals(message.optString("t"))) {
+                enqueueStopTunnel("对端已断开连接", session);
+                throw new java.io.IOException("对端已断开连接");
+            }
             if (!"SpeedTestRequest".equals(message.optString("t", ""))) {
                 return message;
             }
@@ -2076,29 +2086,14 @@ public final class WgvpnService extends VpnService {
         sendBroadcast(intent, InternalBroadcasts.PERMISSION);
     }
 
-    /**
-     * 停止健康 client：尽力发 Stop 通知让被动端即时清理（对齐桌面 notify_remote_tunnel_stop），
-     * 然后关闭 socket。发 Stop 失败静默忽略（被动端有 60s 心跳超时兜底）。
-     *
-     * 会话级隔离（评审 round 3 阻塞 1 / round 4 阻塞 1）：beginStop 在控制器锁内
-     * 原子捕获并作废（会话、绑定线程、socket、待认领测速请求）并清握手标记、作废
-     * 测速操作身份、释放门——旧健康线程醒来后发现自己会话已作废，只清理自己的
-     * socket；本方法在锁外只关闭/中断/唤醒捕获到的局部目标对象，显式停止、
-     * onDestroy 与 executor 停止并发时不会空指针、不会误中断新线程，旧任务的
-     * endSpeedTest(旧令牌) 也不会影响新会话的门。
-     */
+    /** 撤销健康会话并关闭旧连接，对端停止确认由 native 清理队列执行。 */
     private void stopHealthClient() {
-        shutdownCapturedHealthTargets(healthController.beginStop());
+        synchronized (pendingPeerStops) {
+            shutdownCapturedHealthTargets(healthController.beginStop());
+        }
     }
 
-    /**
-     * 锁外关闭/唤醒捕获到的停止目标（评审 round 5 阻塞 1 阶段 2 共用体）：
-     * 待认领测速请求置失败并唤醒 → 发 Stop 帧 → 关闭 socket → 中断绑定线程。
-     * stopHealthClient（beginStop 路径）与 watchdog 停机任务（claimTimeoutStop
-     * 路径）共用——两条路径的目标都在控制器锁内原子捕获，本方法只对局部捕获
-     * 对象做 I/O，不持有任何锁、不触碰共享状态；显式停止、onDestroy、executor
-     * 停止与 watchdog 停机并发时不会空指针、不会误中断新线程。
-     */
+    /** 取消捕获到的测速请求和健康线程，保留该会话的对端停止参数。 */
     private void shutdownCapturedHealthTargets(HealthSessionController.StopTargets targets) {
         // 评审 round 4 阻塞 1：待认领测速请求随会话一并原子捕获并取消，锁外只唤醒
         // 捕获到的请求；旧 control 任务随后的 offer 由 offerSpeedTest 锁内校验，
@@ -2108,16 +2103,11 @@ public final class WgvpnService extends VpnService {
             pending.error = "健康通道已断开，测速已取消";
             pending.completed.countDown();
         }
+        if (targets.session != null && !targets.session.peerVirtualIp.isEmpty()) {
+            pendingPeerStops.offer(targets.session);
+        }
         java.net.Socket socket = targets.socket;
         if (socket != null && !socket.isClosed()) {
-            try {
-                java.io.DataOutputStream out = new java.io.DataOutputStream(
-                        new java.io.BufferedOutputStream(socket.getOutputStream()));
-                HealthFrameCodec.write(out, "{\"t\":\"Stop\",\"c\":{\"reason\":\"initiator_closed\"}}");
-                out.flush();
-            } catch (Exception e) {
-                Log.w(TAG, "health send Stop failed: " + e.getMessage());
-            }
             try { socket.close(); } catch (Exception ignored) {}
         }
         // 唤醒可能正在 sleep 的心跳线程：只中断绑定到被捕获会话的线程——即使
@@ -2234,8 +2224,13 @@ public final class WgvpnService extends VpnService {
     }
 
     private void enqueueStopTunnel(String message) {
+        enqueueStopTunnel(message, null);
+    }
+
+    private void enqueueStopTunnel(String message, HealthSessionController.Session expected) {
         try {
-            Runnable cancelSignal = stopClaimGate.enqueueStop(() -> activeAttempt, () -> {
+            Runnable cancelSignal = stopClaimGate.enqueueStop(
+                    () -> expected == null || healthController.isCurrent(expected) ? activeAttempt : null, () -> {
                 healthController.markCancelled();
                 cancelRecoveryLocked();
                 // 线程由串行队列复用，必须在它退出本次建链前中断。
@@ -2269,9 +2264,15 @@ public final class WgvpnService extends VpnService {
     }
 
     /**
-     * 清理 native 资源：WG -> gonc -> TUN。
+     * 在工作队列确认对端停止后，依次清理 WG、gonc 和 TUN 资源。
      */
     private String cleanupNative() {
+        stopHealthClient();
+        HealthSessionController.Session stopped;
+        while ((stopped = pendingPeerStops.poll()) != null) {
+            try { TunnelStopClient.stop(stopped.sourceDeviceId, stopped.peerVirtualIp, stopped.healthPort); }
+            catch (Exception error) { Log.w(TAG, "peer stop confirmation failed", error); }
+        }
         StringBuilder errors = new StringBuilder();
         releaseTunnelWakeLock();
         // TUN fd 不再在这里处理（评审 round 2 建议 7）：原 fd 生命周期由建链
@@ -2575,7 +2576,7 @@ public final class WgvpnService extends VpnService {
                 : new Notification.Builder(this);
         // contentIntent：点击通知跳转到 App 主界面（MainActivity）。
         // Android 12+ (API 31+) 要求 PendingIntent 必须指定 mutability 标志，这里用 IMMUTABLE。
-        Intent openApp = new Intent(this, MainActivity.class);
+        Intent openApp = getPackageManager().getLaunchIntentForPackage(getPackageName());
         openApp.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {

@@ -1,4 +1,4 @@
-# Android 客户端自动构建。
+# Android / iOS 手机客户端自动构建。
 #
 # 仓库布局要求（与桌面端 build.yml 同一套兄弟目录约束）：
 #   p2premote-android-client（本仓库）
@@ -39,13 +39,19 @@ on:
         description: '版本号（三段式 SemVer，例如 1.6.4）'
         required: true
         type: string
+      platform:
+        description: '构建平台'
+        required: true
+        default: all
+        type: choice
+        options: [all, android, ios, ios-device]
 
 permissions:
   contents: read
 
 # 同一 ref 的新 push 取消进行中的旧 run；手动 dispatch 只排队不取消
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.ref }}-${{ inputs.platform || 'all' }}
   cancel-in-progress: ${{ github.event_name == 'push' }}
 
 env:
@@ -56,6 +62,7 @@ env:
 jobs:
   android-apk:
     name: Android APK（arm64-v8a + x86_64）
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'android'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
@@ -68,8 +75,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/p2premote-punch-rs
-          # 锁定远端 master 提交 SHA（2026-12-08 经 git ls-remote 验证存在），保证历史 tag 可复现构建
-          ref: ef5bb82aaafbd8a1244bd0002d78185dc4f85df4
+          # 包含手机端所需的 WS 信令和 IPv6 可用性探测接口。
+          ref: 225106c6eeaca7db6650e63df01aee6e4372914b
           path: p2premote-punch-rs
           token: ${{ env.CHECKOUT_TOKEN }}
 
@@ -125,6 +132,18 @@ jobs:
 
       - name: Check release signing and version rules
         run: ./gradlew -p scripts/tests verifyReleaseConfig --no-daemon
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.19.6'
+          cache: true
+
+      - name: Check Flutter mobile UI
+        working-directory: mobile
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
 
       - name: Restore fixed release keystore
         shell: bash
@@ -215,12 +234,146 @@ jobs:
         shell: bash
         run: rm -f "$RUNNER_TEMP/p2premote-release.p12"
 
+      - name: Test Android native services
+        working-directory: mobile/android
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: p2pRemote-${{ steps.version.outputs.version }}
           path: artifacts/p2pRemote-*.apk
           if-no-files-found: error
+
+  ios:
+    name: iOS ${{ matrix.target }}
+    if: github.event_name != 'workflow_dispatch' || inputs.platform != 'android'
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.platform == 'ios-device' && '["device"]' || '["simulator", "device"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Report Apple toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/p2premote-punch-rs
+          ref: 225106c6eeaca7db6650e63df01aee6e4372914b
+          path: p2premote-punch-rs
+          token: ${{ env.CHECKOUT_TOKEN }}
+      - run: mv "$GITHUB_WORKSPACE/p2premote-punch-rs" "$GITHUB_WORKSPACE/../p2premote-punch-rs"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.19.6'
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+        if: matrix.target == 'device'
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.target == 'device'
+        with:
+          workspaces: ios-native
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache-dependency-path: ios-wg/go.sum
+        if: matrix.target == 'device'
+      - name: Test native mobile adapters
+        if: matrix.target == 'device'
+        run: |
+          cargo test --locked --manifest-path ios-native/Cargo.toml --lib
+          cd ios-wg
+          go test ./...
+      - name: Resolve iOS version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          elif [[ -n "$REQUESTED_VERSION" ]]; then
+            version="$REQUESTED_VERSION"
+          else
+            version="$(sed -n 's/^p2premoteBaseVersion=//p' gradle.properties | tr -d '\r')"
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "MOBILE_BUILD_NAME=$version" >> "$GITHUB_ENV"
+          ios_ci_run="$GITHUB_RUN_NUMBER"
+          echo "MOBILE_BUILD_NUMBER=$((ios_ci_run / 10000 + 1)).$((ios_ci_run / 100 % 100)).$((ios_ci_run % 100))" >> "$GITHUB_ENV"
+      - name: Check Flutter mobile UI
+        if: matrix.target == 'simulator'
+        working-directory: mobile
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+      - name: Build iOS simulator app
+        if: matrix.target == 'simulator'
+        working-directory: mobile
+        run: |
+          set -o pipefail
+          mkdir -p ../artifacts
+          flutter build ios --simulator --debug --build-name "$MOBILE_BUILD_NAME" --build-number "$MOBILE_BUILD_NUMBER" 2>&1 | tee ../artifacts/ios-simulator-build.log
+      - name: Boot iOS simulator
+        if: matrix.target == 'simulator'
+        timeout-minutes: 5
+        run: |
+          device="$(xcrun simctl list devices available --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for runtime,devices in d["devices"].items() if ".iOS-" in runtime for x in devices if x["name"].startswith("iPhone") and x["isAvailable"]))')"
+          echo "IOS_SIMULATOR_ID=$device" >> "$GITHUB_ENV"
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device" -b
+      - name: Launch iOS simulator app
+        if: matrix.target == 'simulator'
+        timeout-minutes: 3
+        working-directory: mobile
+        run: |
+          set -x
+          xcrun simctl terminate "$IOS_SIMULATOR_ID" top.p2premote.mobile 2>/dev/null || true
+          xcrun simctl install "$IOS_SIMULATOR_ID" build/ios/iphonesimulator/Runner.app
+          launched="$(xcrun simctl launch "$IOS_SIMULATOR_ID" top.p2premote.mobile)"
+          pid="${launched##*: }"
+          sleep 3
+          kill -0 "$pid"
+          xcrun simctl io "$IOS_SIMULATOR_ID" screenshot ../artifacts/ios-simulator.png
+          tar -czf ../artifacts/p2pRemote-ios-simulator.tar.gz -C build/ios/iphonesimulator Runner.app
+      - name: Run Swift unit tests
+        if: matrix.target == 'simulator'
+        timeout-minutes: 10
+        working-directory: mobile
+        run: |
+          set -o pipefail
+          xcodebuild -project ios/Runner.xcodeproj -scheme Runner -configuration Debug \
+            -destination "platform=iOS Simulator,id=$IOS_SIMULATOR_ID,arch=$(uname -m)" -parallel-testing-enabled NO \
+            -test-timeouts-enabled YES -maximum-test-execution-time-allowance 180 \
+            -resultBundlePath ../artifacts/ios-tests.xcresult \
+            test 2>&1 | tee ../artifacts/ios-tests.log
+      - name: Build device VPN extension without signing
+        if: matrix.target == 'device'
+        working-directory: mobile
+        run: |
+          set -o pipefail
+          mkdir -p ../artifacts
+          flutter pub get
+          flutter build ios --release --no-codesign --verbose --build-name "$MOBILE_BUILD_NAME" --build-number "$MOBILE_BUILD_NUMBER" 2>&1 | tee ../artifacts/ios-device-build.log
+      - name: Collect simulator failure diagnostics
+        if: failure() && matrix.target == 'simulator' && env.IOS_SIMULATOR_ID != ''
+        timeout-minutes: 2
+        run: |
+          mkdir -p artifacts
+          cp "$HOME"/Library/Logs/DiagnosticReports/Runner* artifacts/ 2>/dev/null || true
+          xcrun simctl spawn "$IOS_SIMULATOR_ID" log show --last 3m --style compact \
+            --predicate 'process == "Runner" OR process == "installd" OR process == "SpringBoard"' > artifacts/ios-simulator-system.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-${{ matrix.target }}-validation
+          path: artifacts/
+          if-no-files-found: warn
 
   # push 触发的构建只能拿 zip 形态的 artifact（GitHub 平台机制，下载必为 zip）；
   # 需要直接下载 .apk 原文件走这里：推 v* tag 自动建 Release，APK 作为

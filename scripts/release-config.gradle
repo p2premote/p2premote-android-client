@@ -1,5 +1,6 @@
 // Keystore material is local or supplied through CI secrets, never committed.
-def signingFile = rootProject.file("signing.properties")
+def configRoot = project.hasProperty('signingRoot') ? project.signingRoot : rootProject.projectDir
+def signingFile = new File(configRoot, "signing.properties")
 def signingProperties = new Properties()
 if (signingFile.isFile()) {
     signingFile.withInputStream { signingProperties.load(it) }
@@ -20,7 +21,7 @@ ext.requireReleaseSigning = {
     if (!missing.isEmpty()) {
         throw new GradleException("Release signing is required: missing ${missing.join(', ')}. Configure signing.properties or ANDROID_KEYSTORE_* / ANDROID_KEY_* environment variables. Debug signing is never used for release APKs.")
     }
-    if (!rootProject.file(releaseSigning.storeFile).isFile()) {
+    if (!configRoot.toPath().resolve(releaseSigning.storeFile).toFile().isFile()) {
         throw new GradleException("Release keystore file does not exist. Check storeFile / ANDROID_KEYSTORE_PATH.")
     }
 }

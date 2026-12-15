@@ -11,6 +11,7 @@ public class DeviceModelTest {
         assertEquals("",empty.remoteAccessAddress("100.99.0.1"));
         DeviceItem source=new DeviceItem(2,"name","alias"," Android ","uuid","online","public","lan",3389,"location","system","1.14","rdp",true,3390,true);
         assertFalse(source.canAcceptP2P()); assertEquals("alias",source.displayName());
+        assertFalse(new DeviceItem(3,"phone",""," iOS ","uuid","online","","",0).canAcceptP2P());
         assertEquals("100.99.0.1:3390",source.remoteAccessAddress("100.99.0.1"));
         assertEquals("",source.remoteAccessAddress(null)); assertEquals("",source.remoteAccessAddress(""));
         DeviceItem copy=source.withRemoteAccess("",true,-1);
