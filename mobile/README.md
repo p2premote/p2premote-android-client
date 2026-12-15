@@ -67,7 +67,7 @@ iOS 本地构建号默认为 `1`。CI 根据运行序号生成三段式构建号
 
 只检查真机 VPN 扩展编译时，`platform` 选择 `ios-device`。
 
-`ios-simulator-validation` 产物包含模拟器应用 `p2pRemote-ios-simulator.tar.gz`、启动截图 `ios-simulator.png`、Xcode 测试结果 `ios-tests.xcresult` 和构建日志。`ios-device-validation` 保存真机目标的编译日志。失败时也保留已生成的日志和报告。
+`ios-simulator-validation` 产物包含模拟器应用 `p2pRemote-ios-simulator.tar.gz`、启动截图 `ios-simulator.png`、Xcode 测试结果 `ios-tests.xcresult` 和构建日志。`ios-device-validation` 保存真机目标的编译日志与构建产物；`p2pRemote-ios-<版本>-unsigned` 单独提供按标准 `Payload/Runner.app` 结构打包的未签名测试包 `p2pRemote-ios-<版本>-<sha>-unsigned.ipa`（内含 `PacketTunnel.appex`）。未签名 IPA 需使用外部签名工具（如付费开发者证书重签或 TrollStore）后方可安装，免费个人 Apple ID 不支持 Network Extension 权限。失败时也保留已生成的日志和报告。
 
 模拟器验收包括启动、登录、注册和找回密码、设备刷新、本机别名、连接设置、版本提示，以及退出后重新登录。真实账号测试应使用测试账号。
 

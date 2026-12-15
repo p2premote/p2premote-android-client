@@ -360,6 +360,30 @@ jobs:
           mkdir -p ../artifacts
           flutter pub get
           flutter build ios --release --no-codesign --verbose --build-name "$MOBILE_BUILD_NAME" --build-number "$MOBILE_BUILD_NUMBER" 2>&1 | tee ../artifacts/ios-device-build.log
+      - name: Package unsigned IPA
+        if: matrix.target == 'device'
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          app_dir="build/ios/iphoneos/Runner.app"
+          test -d "$app_dir"
+          test -d "$app_dir/PlugIns/PacketTunnel.appex"
+          short_sha="$(git rev-parse --short=6 HEAD)"
+          ipa_name="p2pRemote-ios-${MOBILE_BUILD_NAME}-${short_sha}-unsigned.ipa"
+          staging="$(mktemp -d)"
+          trap 'rm -rf "$staging"' EXIT
+          mkdir -p "$staging/Payload" ../artifacts
+          cp -a "$app_dir" "$staging/Payload/"
+          (cd "$staging" && zip -qry "$GITHUB_WORKSPACE/artifacts/$ipa_name" Payload)
+          unzip -l "../artifacts/$ipa_name" | grep -q "Payload/Runner.app/PlugIns/PacketTunnel.appex/"
+          ls -lh "../artifacts/$ipa_name"
+      - name: Upload unsigned IPA
+        if: matrix.target == 'device'
+        uses: actions/upload-artifact@v4
+        with:
+          name: p2pRemote-ios-${{ env.MOBILE_BUILD_NAME }}-unsigned
+          path: artifacts/p2pRemote-ios-*-unsigned.ipa
+          if-no-files-found: error
       - name: Collect simulator failure diagnostics
         if: failure() && matrix.target == 'simulator' && env.IOS_SIMULATOR_ID != ''
         timeout-minutes: 2
@@ -372,7 +396,9 @@ jobs:
         if: always()
         with:
           name: ios-${{ matrix.target }}-validation
-          path: artifacts/
+          path: |
+            artifacts/
+            !artifacts/*.ipa
           if-no-files-found: warn
 
   # push 触发的构建只能拿 zip 形态的 artifact（GitHub 平台机制，下载必为 zip）；
