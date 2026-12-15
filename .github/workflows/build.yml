@@ -69,10 +69,10 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout p2premote-android-client
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Checkout p2premote-punch-rs
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: ${{ github.repository_owner }}/p2premote-punch-rs
           # 包含手机端所需的 WS 信令和 IPv6 可用性探测接口。
@@ -81,7 +81,7 @@ jobs:
           token: ${{ env.CHECKOUT_TOKEN }}
 
       - name: Checkout p2premote-wg-ffi
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: ${{ github.repository_owner }}/p2premote-wg-ffi
           # 锁定远端 master 提交 SHA（2026-12-09 经 git ls-remote 验证存在），保证历史 tag 可复现构建
@@ -124,7 +124,7 @@ jobs:
           "$SDKMANAGER" --install "ndk;$NDK_VERSION"
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -173,12 +173,12 @@ jobs:
 
       - name: Cache libwgmobile.aar
         id: aar-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ../p2premote-wg-ffi/libwgmobile.aar
           key: libwgmobile-aar-${{ env.WGFFI_SHA }}
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.25'
           cache-dependency-path: ../p2premote-wg-ffi/mobile/libwgmobile/go.sum
@@ -239,7 +239,7 @@ jobs:
         run: ./gradlew :app:testDebugUnitTest --no-daemon
 
       - name: Upload APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: p2pRemote-${{ steps.version.outputs.version }}
           path: artifacts/p2pRemote-*.apk
@@ -255,12 +255,12 @@ jobs:
       matrix:
         target: ${{ fromJSON(inputs.platform == 'ios-device' && '["device"]' || '["simulator", "device"]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Report Apple toolchain
         run: |
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           repository: ${{ github.repository_owner }}/p2premote-punch-rs
           ref: 225106c6eeaca7db6650e63df01aee6e4372914b
@@ -279,7 +279,7 @@ jobs:
         if: matrix.target == 'device'
         with:
           workspaces: ios-native
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.26'
           cache-dependency-path: ios-wg/go.sum
@@ -379,7 +379,7 @@ jobs:
           ls -lh "../artifacts/$ipa_name"
       - name: Upload unsigned IPA
         if: matrix.target == 'device'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: p2pRemote-ios-${{ env.MOBILE_BUILD_NAME }}-unsigned
           path: artifacts/p2pRemote-ios-*-unsigned.ipa
@@ -392,7 +392,7 @@ jobs:
           cp "$HOME"/Library/Logs/DiagnosticReports/Runner* artifacts/ 2>/dev/null || true
           xcrun simctl spawn "$IOS_SIMULATOR_ID" log show --last 3m --style compact \
             --predicate 'process == "Runner" OR process == "installd" OR process == "SpringBoard"' > artifacts/ios-simulator-system.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: ios-${{ matrix.target }}-validation
@@ -414,7 +414,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           path: release-source
 
@@ -425,12 +425,12 @@ jobs:
           git -C release-source for-each-ref --format='%(contents)' "$GITHUB_REF" > "$RUNNER_TEMP/release-notes.md"
 
       - name: Download APK artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: p2pRemote-${{ needs.android-apk.outputs.version }}
 
       - name: Attach APK to Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: p2pRemote-*.apk
           body_path: ${{ runner.temp }}/release-notes.md
