@@ -29,7 +29,7 @@
 # VpnService 子类、Broadcast、Activity 等被系统/反射引用，保留类名。
 # 注：四大组件由 manifest 声明，AGP 会自动 keep，此处为显式保险。
 -keep class top.p2premote.android.WgvpnService { *; }
--keep class top.p2premote.android.MainActivity { *; }
+-keep class top.p2premote.android.MobileActivity { *; }
 # Rust JNI 使用静态符号 Java_top_p2premote_android_Riperf3Native_* 绑定，类/方法名不可混淆。
 -keep class top.p2premote.android.Riperf3Native { *; }
 

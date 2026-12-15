@@ -30,7 +30,6 @@ android {
     }
     sourceSets {
         main.java.srcDirs += new File(nativeRoot, 'app/src/main/java')
-        main.java.exclude '**/MainActivity.java'
         main.res.srcDirs = [new File(nativeRoot, 'app/src/main/res')]
         main.jniLibs.srcDirs = [new File(nativeRoot, 'app/src/main/jniLibs')]
         test.java.srcDirs = [new File(nativeRoot, 'app/src/test/java')]

@@ -10,7 +10,9 @@ Android 和 iOS 共用 Flutter 手机界面。手机端只发起连接，连接�
 
 | 路径 | 用途 |
 | --- | --- |
-| `lib/` | Android 和 iOS 共用的 Flutter 界面 |
+| `lib/core/` | 数据模型、原生桥接封装、全局状态控制器、浅色/深色主题与中英文国际化 |
+| `lib/widgets/` | 平台图标徽章、状态胶囊、卡片与指标瓦片等通用组件 |
+| `lib/screens/` | 账号、连接、设备、我的、连接设置、强制更新等页面 |
 | `android/` | Flutter Android 工程和 `MobileActivity` 桥接 |
 | `../app/src/main/java/` | Android 账号、在线状态和 VPN 原生服务 |
 | `ios/Runner/` | iOS Flutter 桥接和 VPN 配置 |
@@ -19,7 +21,7 @@ Android 和 iOS 共用 Flutter 手机界面。手机端只发起连接，连接�
 | `../ios-native/` | Rust P2P 信令、地址交换、打洞和测速 |
 | `../ios-wg/` | Go WireGuard 与系统包接口 |
 
-Android Flutter 工程直接引用手机仓库的原生服务源码。原 Java `MainActivity` 不参与 Flutter APK 编译。
+Android Flutter 工程直接复用手机仓库的原生服务源码，旧版原生 Android UI（`MainActivity` 等）已移除。
 
 ## Android 构建
 
