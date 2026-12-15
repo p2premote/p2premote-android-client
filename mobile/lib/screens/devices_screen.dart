@@ -58,7 +58,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         children: [
-          // 顶部状态汇总与同步状态
+          // 顶部状态汇总（仅在在线心跳未连接时显示弱提示，正常态保持清爽）
           Row(
             children: [
               Expanded(
@@ -74,17 +74,12 @@ class _DevicesScreenState extends State<DevicesScreen> {
                   ),
                 ),
               ),
-              StatusBadge(
-                label: controller.status.isPresenceConnected
-                    ? strings.presenceSynced
-                    : strings.presenceSyncing,
-                foreground: controller.status.isPresenceConnected
-                    ? semantic.success
-                    : semantic.warning,
-                background: controller.status.isPresenceConnected
-                    ? semantic.successSoft
-                    : semantic.warningSoft,
-              ),
+              if (!controller.status.isPresenceConnected)
+                StatusBadge(
+                  label: strings.presenceSyncing,
+                  foreground: semantic.warning,
+                  background: semantic.warningSoft,
+                ),
             ],
           ),
           const SizedBox(height: 12),

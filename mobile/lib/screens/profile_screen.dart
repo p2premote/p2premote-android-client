@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../core/i18n/app_strings.dart';
+import '../core/models/app_status.dart';
 import '../core/state/mobile_controller.dart';
 import '../core/theme/app_theme.dart';
 import '../widgets/status_badge.dart';
@@ -81,7 +82,7 @@ class ProfileScreen extends StatelessWidget {
                     children: [
                       if (status.memberExpireTime.isNotEmpty)
                         Text(
-                          '${strings.memberExpire}：${status.memberExpireTime}',
+                          '${strings.memberExpire}：${formatDateTimeLabel(status.memberExpireTime)}',
                           style: TextStyle(
                             fontSize: 12.5,
                             color: semantic.textSecondary,
@@ -89,7 +90,7 @@ class ProfileScreen extends StatelessWidget {
                         ),
                       if (status.trialExpireTime.isNotEmpty)
                         Text(
-                          '${strings.trialExpire}：${status.trialExpireTime}',
+                          '${strings.trialExpire}：${formatDateTimeLabel(status.trialExpireTime)}',
                           style: TextStyle(
                             fontSize: 12.5,
                             color: semantic.textSecondary,

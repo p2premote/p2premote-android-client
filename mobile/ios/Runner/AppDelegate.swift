@@ -37,7 +37,7 @@ final class IOSMobileClient: NSObject, @preconcurrency FlutterStreamHandler {
   private var presenceGeneration = 0
   private var updateRequired = false
   private var sessionResumed = false
-  private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.14.1"
+  private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.15.0"
 
   init(controller: UIViewController) {
     self.controller = controller

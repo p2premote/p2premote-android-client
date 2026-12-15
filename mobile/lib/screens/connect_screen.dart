@@ -116,17 +116,6 @@ class _ConnectScreenState extends State<ConnectScreen> {
               ],
             ),
           ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-          child: Text(
-            strings.usageFooterHint,
-            style: TextStyle(
-              fontSize: 12.5,
-              height: 1.45,
-              color: semantic.textMuted,
-            ),
-          ),
-        ),
       ],
     );
   }

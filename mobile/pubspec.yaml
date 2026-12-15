@@ -1,7 +1,7 @@
 name: p2premote_mobile
 description: p2pRemote mobile VPN client
 publish_to: none
-version: 1.14.1+1
+version: 1.15.0+1
 environment:
   sdk: '>=3.3.0 <4.0.0'
 dependencies:

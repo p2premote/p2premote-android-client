@@ -84,5 +84,15 @@ void main() {
       });
       expect(status.selectedDeviceId, isNull);
     });
+
+    test('formats ISO-8601 expiry timestamps into concise local date-time', () {
+      final formatted =
+          formatDateTimeLabel('2026-04-28T16:28:58.451025+08:00');
+      expect(RegExp(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$').hasMatch(formatted),
+          isTrue);
+      expect(formatDateTimeLabel('2026-04-28'), '2026-04-28');
+      expect(formatDateTimeLabel('invalid-date'), 'invalid-date');
+      expect(formatDateTimeLabel(''), '');
+    });
   });
 }

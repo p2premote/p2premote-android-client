@@ -139,9 +139,6 @@ class AppStrings {
       isEnglish ? 'Speed test failed: $msg' : '测速失败：$msg';
   String get speedDownload => isEnglish ? 'Download' : '下载';
   String get speedUpload => isEnglish ? 'Upload' : '上传';
-  String get usageFooterHint => isEnglish
-      ? 'Once connected, use RDP, VNC, SSH or browser apps to reach the peer virtual IP and shared LAN subnets.'
-      : '连接后，可通过其他应用访问对端虚拟 IP 和共享网段。';
   String get iosSimulatorUnsupported => isEnglish
       ? 'iOS Simulator does not support VPN tunnels. Please test on an iPhone or iPad.'
       : 'iOS 模拟器不支持 VPN 隧道，请使用 iPhone 或 iPad 测试连接。';
@@ -156,7 +153,6 @@ class AppStrings {
   // 设备页
   String deviceSummary(int total, int online) =>
       isEnglish ? '$total devices · $online online' : '共 $total 台 · $online 台在线';
-  String get presenceSynced => isEnglish ? 'Synced' : '状态已同步';
   String get presenceSyncing => isEnglish ? 'Syncing' : '正在同步状态';
   String get searchDevicesHint =>
       isEnglish ? 'Search device name or alias' : '搜索设备名、别名或系统';

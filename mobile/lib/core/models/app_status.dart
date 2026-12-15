@@ -138,3 +138,21 @@ class ConnectionPreferences {
         'prefer_tcp': preferTcp,
       };
 }
+
+/// 将服务端返回的 ISO-8601 时间字符串格式化为易读的本地时间（YYYY-MM-DD HH:mm）。
+String formatDateTimeLabel(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return '';
+  if (RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(trimmed)) {
+    return trimmed;
+  }
+  final parsed = DateTime.tryParse(trimmed);
+  if (parsed == null) return trimmed;
+  final local = parsed.toLocal();
+  final y = local.year.toString().padLeft(4, '0');
+  final m = local.month.toString().padLeft(2, '0');
+  final d = local.day.toString().padLeft(2, '0');
+  final hh = local.hour.toString().padLeft(2, '0');
+  final mm = local.minute.toString().padLeft(2, '0');
+  return '$y-$m-$d $hh:$mm';
+}

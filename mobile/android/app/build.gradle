@@ -8,7 +8,7 @@ ext.signingRoot = nativeRoot
 apply from: new File(nativeRoot, 'scripts/release-config.gradle')
 def flutterSettings = new Properties()
 rootProject.file('local.properties').withInputStream { flutterSettings.load(it) }
-def version = project.findProperty('p2premoteClientVersion') ?: flutterSettings.getProperty('flutter.versionName', '1.14.1')
+def version = project.findProperty('p2premoteClientVersion') ?: flutterSettings.getProperty('flutter.versionName', '1.15.0')
 
 android {
     namespace 'top.p2premote.android'
