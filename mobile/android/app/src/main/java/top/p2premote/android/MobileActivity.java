@@ -43,7 +43,9 @@ public final class MobileActivity extends FlutterActivity {
                 Bundle extras = intent.getExtras();
                 if (extras != null) for (String key : extras.keySet()) snapshot.put(key, extras.get(key));
                 String kind;
-                if (WgvpnService.ACTION_SPEED_RESULT.equals(intent.getAction())) {
+                if (WsConnection.ACTION_SESSION_REVOKED.equals(intent.getAction())) {
+                    kind = "session_revoked";
+                } else if (WgvpnService.ACTION_SPEED_RESULT.equals(intent.getAction())) {
                     speed = snapshot; kind = "speed_test";
                 } else if (PresenceService.ACTION_STATUS.equals(intent.getAction())) {
                     presence = intent.getStringExtra(PresenceService.EXTRA_STATE); kind = "presence";
@@ -63,6 +65,7 @@ public final class MobileActivity extends FlutterActivity {
         IntentFilter filter = new IntentFilter(WgvpnService.ACTION_STATUS);
         filter.addAction(WgvpnService.ACTION_SPEED_RESULT);
         filter.addAction(PresenceService.ACTION_STATUS);
+        filter.addAction(WsConnection.ACTION_SESSION_REVOKED);
         ContextCompat.registerReceiver(this, receiver, filter, InternalBroadcasts.PERMISSION,
                 null, ContextCompat.RECEIVER_NOT_EXPORTED);
         startService(new Intent(this, WgvpnService.class).setAction(WgvpnService.ACTION_QUERY));
@@ -155,6 +158,8 @@ public final class MobileActivity extends FlutterActivity {
                 api.login(server, data.getString("identifier"), data.getString("password"));
                 api.registerCurrentDevice(this);
                 return null;
+            case "GetLoginSessions": return api.loginSessions();
+            case "RevokeLoginSession": api.revokeSession(data.getString("id")); return null;
             case "GetDeviceList": {
                 JSONArray list = new JSONArray();
                 for (DeviceItem d : api.listDevices()) list.put(new JSONObject()
@@ -184,6 +189,11 @@ public final class MobileActivity extends FlutterActivity {
             case "Logout":
                 startService(new Intent(this, WgvpnService.class).setAction(WgvpnService.ACTION_STOP));
                 startService(new Intent(this, PresenceService.class).setAction(PresenceService.ACTION_STOP));
+                try {
+                    api.revokeCurrent();
+                } catch (Exception e) {
+                    android.util.Log.w("MobileActivity", "Could not confirm server logout");
+                }
                 store.clear();
                 return null;
             default: throw new IllegalArgumentException("未知手机端操作：" + type);

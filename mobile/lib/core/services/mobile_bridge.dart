@@ -71,6 +71,12 @@ class MobileBridge {
     await call('ResumeSession');
   }
 
+  Future<List> loginSessions() async => await call('GetLoginSessions') as List;
+
+  Future<void> revokeSession(String id) async {
+    await call('RevokeLoginSession', {'id': id});
+  }
+
   Future<List<DeviceItem>> fetchDevices() async {
     final raw = await call('GetDeviceList') as List;
     return raw

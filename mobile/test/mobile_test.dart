@@ -8,6 +8,15 @@ import 'package:p2premote_mobile/screens/account_screen.dart';
 import 'package:p2premote_mobile/screens/connection_settings_screen.dart';
 
 class TestBridge extends MobileBridge {
+  final sessions = [
+    for (final id in ['self', 'laptop', 'phone'])
+      {
+        'id': id,
+        'name': id,
+        'current': id == 'self',
+        'created_at': '2026-12-17T05:00:00Z'
+      },
+  ];
   final calls = <String>[];
   final callPayloads = <String, Map<String, dynamic>?>{};
   final eventController = StreamController<Map<String, dynamic>>.broadcast();
@@ -66,6 +75,13 @@ class TestBridge extends MobileBridge {
     calls.add(type);
     callPayloads[type] = data;
     switch (type) {
+      case 'GetLoginSessions':
+        return sessions.toList();
+      case 'RevokeLoginSession':
+        final id = data!['id'];
+        sessions.removeWhere((row) =>
+            id == 'others' ? row['current'] == false : row['id'] == id);
+        return null;
       case 'Status':
         return state;
       case 'CheckVersion':
@@ -93,6 +109,46 @@ class TestBridge extends MobileBridge {
 }
 
 void main() {
+  testWidgets('profile manages sessions and closes on remote logout',
+      (tester) async {
+    final bridge = TestBridge();
+    addTearDown(bridge.dispose);
+    await tester
+        .pumpWidget(MobileApp(bridge: bridge, initialLanguage: AppLanguage.zh));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('我的').last);
+    await tester.pumpAndSettle();
+    expect(find.text('登录设备管理'), findsNothing);
+    await tester.ensureVisible(find.text('设置'));
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('登录设备管理'));
+    await tester.pumpAndSettle();
+    expect(find.text('当前登录'), findsOneWidget);
+    expect(find.text('退出登录'), findsNWidgets(2));
+    await tester.tap(find.text('退出登录').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(bridge.sessions, hasLength(3));
+    await tester.tap(find.text('退出登录').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '退出登录'));
+    await tester.pumpAndSettle();
+    expect(find.text('laptop'), findsNothing);
+    expect(find.text('phone'), findsOneWidget);
+    await tester.tap(find.text('退出其他所有设备'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '退出登录'));
+    await tester.pumpAndSettle();
+    expect(bridge.sessions.single['id'], 'self');
+    expect(find.text('退出登录'), findsNothing);
+    bridge.eventController.add({'kind': 'session_revoked', 'data': {}});
+    await tester.pumpAndSettle();
+    expect(find.byType(AccountScreen), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
       'registration rejects mismatched passwords before sending a request',
       (tester) async {
@@ -255,7 +311,8 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('profile supports switching language to English and editing alias',
+  testWidgets(
+      'profile supports switching language to English and editing alias',
       (tester) async {
     final bridge = TestBridge();
     addTearDown(bridge.dispose);
@@ -284,7 +341,7 @@ void main() {
     await tester.tap(find.text('English'));
     await tester.pumpAndSettle();
     expect(find.text('Profile'), findsWidgets);
-    expect(find.text('Connection Settings'), findsOneWidget);
+    expect(find.text('Settings'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 }

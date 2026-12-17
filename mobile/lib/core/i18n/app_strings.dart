@@ -25,6 +25,16 @@ class AppStringsScope extends InheritedWidget {
 /// 手机端轻量化中英文文案表，避免引入复杂代码生成依赖。
 class AppStrings {
   const AppStrings(this.isEnglish);
+  String get settingsTitle => isEnglish ? 'Settings' : '设置';
+  String get settingsSubtitle => isEnglish ? 'Devices and connection preferences' : '设备管理与连接偏好';
+  String get sessionsTitle => isEnglish ? 'Manage signed-in devices' : '登录设备管理';
+  String get sessionsHere => isEnglish ? 'Current session' : '当前登录';
+  String get sessionsOther => isEnglish ? 'Sign out all other devices' : '退出其他所有设备';
+  String get sessionsOne => isEnglish ? 'Sign out this session and disconnect its remote connections?' : '退出该登录并断开相关远程连接？';
+  String get sessionsAll => isEnglish ? 'Keep only this session and disconnect all other sessions?' : '仅保留当前登录，退出其他所有设备并断开相关远程连接？';
+  String get sessionsTime => isEnglish ? 'Signed in' : '登录时间';
+  String get sessionsFail => isEnglish ? 'Could not update sessions. Try again.' : '无法更新登录设备，请重试';
+  String get sessionsUnknown => isEnglish ? 'Unnamed device' : '未命名设备';
 
   final bool isEnglish;
 

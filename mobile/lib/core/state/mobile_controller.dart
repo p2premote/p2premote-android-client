@@ -119,6 +119,10 @@ class MobileController extends ChangeNotifier {
   void _handleEvent(MobileEvent event) {
     if (_disposed) return;
     switch (event.kind) {
+      case 'session_revoked':
+        _clearSession();
+        _notify();
+        break;
       case 'tunnel':
         _tunnel = TunnelSnapshot.fromMap(event.data);
         if (!_tunnel.isConnected && !_speed.running) {
@@ -171,13 +175,17 @@ class MobileController extends ChangeNotifier {
 
   /// 刷新设备列表与最新状态快照。
   Future<void> refresh() async {
-    final results = await Future.wait<dynamic>([
-      bridge.fetchDevices(),
-      bridge.fetchStatus(),
-    ]);
-    if (_disposed) return;
-    _devices = results[0] as List<DeviceItem>;
-    final latestStatus = results[1] as AppStatus;
+    final generation = _sessionGeneration;
+    final latestStatus = await bridge.fetchStatus();
+    if (_disposed || generation != _sessionGeneration) return;
+    if (!latestStatus.loggedIn) {
+      _clearSession();
+      _notify();
+      return;
+    }
+    final devices = await bridge.fetchDevices();
+    if (_disposed || generation != _sessionGeneration) return;
+    _devices = devices;
     _status = latestStatus;
     if (latestStatus.selectedDeviceId != null) {
       _selectedDeviceId = latestStatus.selectedDeviceId;
@@ -341,13 +349,19 @@ class MobileController extends ChangeNotifier {
   Future<void> logout() async {
     await runAction(() async {
       await bridge.logout();
-      _status = AppStatus.empty;
-      _tunnel = TunnelSnapshot.empty;
-      _speed = SpeedTestResult.idle;
-      _devices = const [];
-      _selectedDeviceId = null;
-      _currentTab = 0;
+      _clearSession();
     });
+  }
+
+  int _sessionGeneration = 0;
+  void _clearSession() {
+    _sessionGeneration++;
+    _status = AppStatus.empty;
+    _tunnel = TunnelSnapshot.empty;
+    _speed = SpeedTestResult.idle;
+    _devices = const [];
+    _selectedDeviceId = null;
+    _currentTab = 0;
   }
 
   String _formatError(Object err) => '$err'.replaceFirst('Exception: ', '');

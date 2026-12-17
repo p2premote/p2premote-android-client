@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../core/i18n/app_strings.dart';
@@ -158,9 +159,13 @@ class ProfileScreen extends StatelessWidget {
               ],
               ListTile(
                 leading: Icon(Icons.tune_rounded, color: semantic.brand),
-                title: Text(strings.connectionSettings),
+                title: Text(defaultTargetPlatform == TargetPlatform.android
+                    ? strings.settingsTitle
+                    : strings.connectionSettings),
                 subtitle: Text(
-                  strings.connectionSettingsSub,
+                  defaultTargetPlatform == TargetPlatform.android
+                      ? strings.settingsSubtitle
+                      : strings.connectionSettingsSub,
                   style:
                       TextStyle(fontSize: 12.5, color: semantic.textSecondary),
                 ),

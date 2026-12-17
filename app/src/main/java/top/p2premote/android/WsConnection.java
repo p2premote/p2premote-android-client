@@ -122,8 +122,11 @@ public final class WsConnection {
         void onStateChanged(String state, String message);
     }
 
+    private Context appContext;
+
     private WsConnection(Context context) {
         this(new SessionStore(context.getApplicationContext()));
+        appContext = context.getApplicationContext();
     }
 
     WsConnection(SessionStore store) {
@@ -291,9 +294,13 @@ public final class WsConnection {
         final Session session;
         try {
             // 不能复用启动时 Session 快照：HTTP 层可能已经旋转 access/refresh token。
-            session = apiClient.ensureFreshSession();
+            session = apiClient.verifiedSession();
         } catch (Exception e) {
             if (isCurrent(generation)) {
+                if (e instanceof ApiClient.ApiException && ((ApiClient.ApiException) e).isCredentialError()) {
+                    sessionRevoked();
+                    return;
+                }
                 handleDisconnect("刷新登录态失败：" + e.getMessage());
             }
             return;
@@ -443,10 +450,27 @@ public final class WsConnection {
     /**
      * 处理服务端推送的消息：p2p_notify_ack 唤醒等待方；p2p_notify 回调 listener。
      */
+    static final String ACTION_SESSION_REVOKED = "top.p2premote.android.SESSION_REVOKED";
+
+    private void sessionRevoked() {
+        stop();
+        sessionStore.clear();
+        if (appContext != null) {
+            appContext.sendBroadcast(new android.content.Intent(ACTION_SESSION_REVOKED)
+                    .setPackage(appContext.getPackageName()), InternalBroadcasts.PERMISSION);
+            appContext.stopService(new android.content.Intent(appContext, WgvpnService.class));
+            appContext.stopService(new android.content.Intent(appContext, PresenceService.class));
+        }
+    }
+
     private void handleMessage(String text) {
         try {
             JSONObject msg = new JSONObject(text);
             String type = msg.optString("type", "");
+            if ("session_revoked".equals(type)) {
+                sessionRevoked();
+                return;
+            }
             JSONObject payload = msg.optJSONObject("payload");
 
             if ("p2p_notify_ack".equals(type) && payload != null) {

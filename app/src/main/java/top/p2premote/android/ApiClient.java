@@ -76,6 +76,7 @@ final class ApiClient {
     Session login(String serverUrl, String identifier, String password) throws Exception {
         JSONObject req = new JSONObject();
         req.put("identifier", identifier);
+        req.put("device_name", "Android " + android.os.Build.MODEL);
         req.put("password", password);
 
         JSONObject data = request(serverUrl, "POST", "/api/v1/auth/login", req, null);
@@ -291,6 +292,25 @@ final class ApiClient {
         req.put("verification_code", verificationCode);
         req.put("new_password", newPassword);
         request(serverUrl, "POST", "/api/v1/auth/reset-password", req, null);
+    }
+
+    org.json.JSONArray loginSessions() throws Exception {
+        return authedRequest(sessionStore.require(), "GET", "/api/v1/auth/sessions", null)
+                .getJSONArray("sessions");
+    }
+
+    void revokeSession(String id) throws Exception {
+        if (!"others".equals(id) && !"current".equals(id)) java.util.UUID.fromString(id);
+        authedRequest(sessionStore.require(), "POST", "/api/v1/auth/sessions/" + id + "/revoke", new JSONObject());
+    }
+
+    void revokeCurrent() throws Exception {
+        revokeSession("current");
+    }
+
+    Session verifiedSession() throws Exception {
+        authedRequest(ensureFreshSession(), "GET", "/api/v1/auth/profile", null);
+        return sessionStore.require();
     }
 
     private JSONObject authedRequest(Session session, String method, String path, JSONObject body) throws Exception {

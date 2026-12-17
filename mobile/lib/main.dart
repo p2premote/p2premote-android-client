@@ -25,12 +25,23 @@ class MobileApp extends StatefulWidget {
 
 class _MobileAppState extends State<MobileApp> {
   late final MobileController _controller;
+  final _navigator = GlobalKey<NavigatorState>();
+  bool _signedIn = false;
+
+  void _onLoginChanged() {
+    final signedIn = _controller.status.loggedIn;
+    if (_signedIn && !signedIn) {
+      _navigator.currentState?.popUntil((route) => route.isFirst);
+    }
+    _signedIn = signedIn;
+  }
 
   @override
   void initState() {
     super.initState();
     _controller = MobileController(bridge: widget.bridge ?? MobileBridge());
     _controller.setLanguage(widget.initialLanguage);
+    _controller.addListener(_onLoginChanged);
     _controller.start();
   }
 
@@ -62,6 +73,7 @@ class _MobileAppState extends State<MobileApp> {
         return AppStringsScope(
           strings: strings,
           child: MaterialApp(
+            navigatorKey: _navigator,
             title: strings.appName,
             debugShowCheckedModeBanner: false,
             theme: buildMobileTheme(Brightness.light),

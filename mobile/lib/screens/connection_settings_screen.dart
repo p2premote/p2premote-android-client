@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../core/i18n/app_strings.dart';
@@ -6,7 +7,9 @@ import '../core/services/mobile_bridge.dart';
 import '../core/theme/app_theme.dart';
 import '../widgets/surface_card.dart';
 
-/// 连接设置页面（仅支持 IPv6 优先与 TCP 优先，变更即刻持久化）。
+import 'login_sessions.dart';
+
+/// 登录设备管理与连接偏好设置。
 class ConnectionSettingsScreen extends StatefulWidget {
   const ConnectionSettingsScreen({super.key, required this.bridge});
 
@@ -71,11 +74,31 @@ class _ConnectionSettingsScreenState extends State<ConnectionSettingsScreen> {
     final semantic = context.colors;
     final loaded = _preferIpv6 != null && _preferTcp != null;
 
+    final android = defaultTargetPlatform == TargetPlatform.android;
     return Scaffold(
-      appBar: AppBar(title: Text(strings.connectionSettings)),
+      appBar: AppBar(title: Text(android ? strings.settingsTitle : strings.connectionSettings)),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          if (android) ...[
+            SurfaceCard(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: ListTile(
+                leading: Icon(Icons.devices_rounded, color: semantic.brand),
+                title: Text(strings.sessionsTitle),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => Navigator.push<void>(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => LoginSessions(bridge: widget.bridge),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
+            Text(strings.connectionSettings, style: Theme.of(context).textTheme.titleSmall),
+            const SizedBox(height: 8),
+          ],
           if (!loaded || _saving)
             const Padding(
               padding: EdgeInsets.only(bottom: 12),
