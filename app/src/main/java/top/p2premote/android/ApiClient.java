@@ -70,7 +70,8 @@ final class ApiClient {
         return new ClientVersionPolicy(
                 latestVersion,
                 minSupportedVersion,
-                data.optString("release_notes"));
+                data.optString("release_notes"),
+                data.optString("download_url"));
     }
 
     Session login(String serverUrl, String identifier, String password) throws Exception {

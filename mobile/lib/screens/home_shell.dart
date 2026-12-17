@@ -57,7 +57,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         if (controller.forcedUpdate) {
           return ForceUpdateScreen(
             policy: controller.updatePolicy,
-            onDownload: () => controller.bridge.openDownloadPage(),
+            onDownload: () => controller.bridge.openDownloadPage(
+              url: controller.updatePolicy?.downloadUrl,
+            ),
           );
         }
 
@@ -113,7 +115,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                       .newVersionFound(controller.updatePolicy!.latestVersion),
                   actions: [
                     TextButton(
-                      onPressed: () => controller.bridge.openDownloadPage(),
+                      onPressed: () => controller.bridge.openDownloadPage(
+                        url: controller.updatePolicy?.downloadUrl,
+                      ),
                       child: Text(strings.download),
                     ),
                     TextButton(

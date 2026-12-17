@@ -105,6 +105,7 @@ final class IOSMobileClient: NSObject, @preconcurrency FlutterStreamHandler {
       updateRequired = force
       if force { sessionResumed = false; manager?.connection.stopVPNTunnel(); stopPresence() }
       return ["latest_version": latest, "min_supported_version": minimum,
+        "download_url": p["download_url"] ?? "",
         "release_notes": p["release_notes"] ?? "", "force_update": force,
         "has_update": MobileVersion.compare(version, latest) == .orderedAscending]
     case "Login":
@@ -158,7 +159,11 @@ final class IOSMobileClient: NSObject, @preconcurrency FlutterStreamHandler {
       try sendToProvider(["command": "speed"])
       return nil
     case "OpenDownloadPage":
-      if let url = URL(string: "https://www.p2premote.top/#download") { await UIApplication.shared.open(url) }
+      let rawUrl = text("url").trimmingCharacters(in: .whitespacesAndNewlines)
+      let targetUrl = (rawUrl.hasPrefix("http://") || rawUrl.hasPrefix("https://"))
+        ? rawUrl
+        : "https://www.p2premote.top/#download"
+      if let url = URL(string: targetUrl) { await UIApplication.shared.open(url) }
       return nil
     case "ShareDiagLog":
       let log = FileManager.default.temporaryDirectory.appendingPathComponent("p2premote-diagnostics.txt")

@@ -182,8 +182,12 @@ class MobileBridge {
     });
   }
 
-  Future<void> openDownloadPage() async {
-    await call('OpenDownloadPage');
+  Future<void> openDownloadPage({String? url}) async {
+    final trimmed = url?.trim() ?? '';
+    await call(
+      'OpenDownloadPage',
+      trimmed.isEmpty ? null : {'url': trimmed},
+    );
   }
 
   Future<void> openNotificationSettings() async {

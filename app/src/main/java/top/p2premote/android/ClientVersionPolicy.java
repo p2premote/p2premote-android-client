@@ -5,11 +5,17 @@ final class ClientVersionPolicy {
     final String latestVersion;
     final String minSupportedVersion;
     final String releaseNotes;
+    final String downloadUrl;
 
     ClientVersionPolicy(String latestVersion, String minSupportedVersion, String releaseNotes) {
+        this(latestVersion, minSupportedVersion, releaseNotes, "");
+    }
+
+    ClientVersionPolicy(String latestVersion, String minSupportedVersion, String releaseNotes, String downloadUrl) {
         this.latestVersion = latestVersion == null ? "" : latestVersion;
         this.minSupportedVersion = minSupportedVersion == null ? "" : minSupportedVersion;
         this.releaseNotes = releaseNotes == null ? "" : releaseNotes;
+        this.downloadUrl = downloadUrl == null ? "" : downloadUrl;
     }
 
     boolean requiresForceUpdate(String currentVersion) {

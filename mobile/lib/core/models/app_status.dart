@@ -97,6 +97,7 @@ class VersionPolicy {
     required this.releaseNotes,
     required this.forceUpdate,
     required this.hasUpdate,
+    this.downloadUrl = '',
   });
 
   final String latestVersion;
@@ -104,6 +105,7 @@ class VersionPolicy {
   final String releaseNotes;
   final bool forceUpdate;
   final bool hasUpdate;
+  final String downloadUrl;
 
   factory VersionPolicy.fromMap(Map<String, dynamic> map) {
     return VersionPolicy(
@@ -112,6 +114,7 @@ class VersionPolicy {
       releaseNotes: '${map['release_notes'] ?? ''}',
       forceUpdate: map['force_update'] == true,
       hasUpdate: map['has_update'] == true,
+      downloadUrl: '${map['download_url'] ?? ''}'.trim(),
     );
   }
 }

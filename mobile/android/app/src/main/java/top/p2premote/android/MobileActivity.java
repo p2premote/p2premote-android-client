@@ -92,9 +92,14 @@ public final class MobileActivity extends FlutterActivity {
                         switch (type) {
                             case "StartActiveTunnelJob": connect(data, result); return;
                             case "ShareDiagLog": shareLog(); reply(result, null); return;
-                            case "OpenDownloadPage":
-                                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.p2premote.top/#download")));
+                            case "OpenDownloadPage": {
+                                String rawUrl = data == null ? "" : data.optString("url", "").trim();
+                                String targetUrl = (rawUrl.startsWith("http://") || rawUrl.startsWith("https://"))
+                                        ? rawUrl
+                                        : "https://www.p2premote.top/#download";
+                                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)));
                                 reply(result, null); return;
+                            }
                             case "OpenNotificationSettings":
                                 startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                                         Uri.parse("package:" + getPackageName())));
@@ -150,6 +155,7 @@ public final class MobileActivity extends FlutterActivity {
                     startService(new Intent(this, PresenceService.class).setAction(PresenceService.ACTION_STOP));
                 }
                 return new JSONObject().put("latest_version", p.latestVersion).put("min_supported_version", p.minSupportedVersion)
+                        .put("download_url", p.downloadUrl)
                         .put("release_notes", p.releaseNotes).put("force_update", force).put("has_update", p.hasUpdate(BuildConfig.VERSION_NAME));
             }
             case "Login":
