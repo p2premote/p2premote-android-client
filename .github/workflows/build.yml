@@ -167,7 +167,8 @@ jobs:
           echo "ANDROID_KEYSTORE_PATH=$keystore" >> "$GITHUB_ENV"
 
       # libwgmobile.aar 按 wg-ffi 提交内容缓存：wg-ffi 不动则整段 gomobile
-      # 构建（最慢的一步）直接跳过
+      # 构建（最慢的一步）直接跳过。actions/cache 不允许 `../` 越出工作区，
+      # 因此直接缓存落位后的 app/libs/libwgmobile.aar。
       - name: Resolve wg-ffi revision
         run: echo "WGFFI_SHA=$(git -C ../p2premote-wg-ffi rev-parse HEAD)" >> "$GITHUB_ENV"
 
@@ -175,22 +176,33 @@ jobs:
         id: aar-cache
         uses: actions/cache@v5
         with:
-          path: ../p2premote-wg-ffi/libwgmobile.aar
+          path: app/libs/libwgmobile.aar
           key: libwgmobile-aar-${{ env.WGFFI_SHA }}
 
       - uses: actions/setup-go@v6
+        if: steps.aar-cache.outputs.cache-hit != 'true'
         with:
-          go-version: '1.25'
-          cache-dependency-path: ../p2premote-wg-ffi/mobile/libwgmobile/go.sum
+          go-version: '1.26'
+          # go.sum 位于工作区外的 ../p2premote-wg-ffi，setup-go 缓存不允许 `../` 路径；
+          # libwgmobile.aar 已按 WGFFI_SHA 整包缓存，未命中时再按需拉取 Go 依赖即可。
+          cache: false
 
       - name: Install gomobile and gobind
         if: steps.aar-cache.outputs.cache-hit != 'true'
         # 官方安装要求同时装 gomobile 与 gobind（bind 内部 exec gobind）。
+        # 版本与 ../p2premote-wg-ffi/mobile/libwgmobile/go.mod 中锁定的 golang.org/x/mobile
+        # 保持一致，避免 @latest 漂移要求更高 Go 版本（setup-go@v6 默认 GOTOOLCHAIN=local）。
         # GITHUB_PATH 写入对"后续 step"持久生效，规避 run 块内 export PATH
         # 不被子进程脚本继承的问题（build-android-aar.sh 里 command -v
         # gomobile 失败）；本 step 内用绝对路径自检
         run: |
-          go install golang.org/x/mobile/cmd/gomobile@latest golang.org/x/mobile/cmd/gobind@latest
+          set -euo pipefail
+          mobile_ver="$(cd ../p2premote-wg-ffi/mobile/libwgmobile && go list -m -f '{{.Version}}' golang.org/x/mobile)"
+          if [[ -z "$mobile_ver" ]]; then
+            echo "::error::无法从 ../p2premote-wg-ffi/mobile/libwgmobile/go.mod 解析 golang.org/x/mobile 版本"
+            exit 1
+          fi
+          go install "golang.org/x/mobile/cmd/gomobile@${mobile_ver}" "golang.org/x/mobile/cmd/gobind@${mobile_ver}"
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
           "$(go env GOPATH)/bin/gomobile" version
 
@@ -202,6 +214,7 @@ jobs:
           ../p2premote-wg-ffi/build-android-aar.sh
 
       - name: Copy AAR into app/libs
+        if: steps.aar-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p app/libs
           cp ../p2premote-wg-ffi/libwgmobile.aar app/libs/
@@ -329,18 +342,23 @@ jobs:
           xcrun simctl bootstatus "$device" -b
       - name: Launch iOS simulator app
         if: matrix.target == 'simulator'
-        timeout-minutes: 3
+        # macos-15 冷启动的 iOS 18.5 模拟器在 bootstatus 返回后 SpringBoard 仍会持续做
+        # 首次应用索引/初始化，3 分钟上限易在 install/launch 阶段超时；同时无需在全新
+        # 模拟器上预先调用 simctl terminate（会与冷启动中的 SpringBoard 同步阻塞）。
+        timeout-minutes: 10
         working-directory: mobile
         run: |
           set -x
-          xcrun simctl terminate "$IOS_SIMULATOR_ID" top.p2premote.mobile 2>/dev/null || true
           xcrun simctl install "$IOS_SIMULATOR_ID" build/ios/iphonesimulator/Runner.app
           launched="$(xcrun simctl launch "$IOS_SIMULATOR_ID" top.p2premote.mobile)"
           pid="${launched##*: }"
           sleep 3
           kill -0 "$pid"
           xcrun simctl io "$IOS_SIMULATOR_ID" screenshot ../artifacts/ios-simulator.png
-          tar -czf ../artifacts/p2pRemote-ios-simulator.tar.gz -C build/ios/iphonesimulator Runner.app
+      - name: Package iOS simulator app
+        if: matrix.target == 'simulator'
+        working-directory: mobile
+        run: tar -czf ../artifacts/p2pRemote-ios-simulator.tar.gz -C build/ios/iphonesimulator Runner.app
       - name: Run Swift unit tests
         if: matrix.target == 'simulator'
         timeout-minutes: 10
@@ -390,7 +408,7 @@ jobs:
         run: |
           mkdir -p artifacts
           cp "$HOME"/Library/Logs/DiagnosticReports/Runner* artifacts/ 2>/dev/null || true
-          xcrun simctl spawn "$IOS_SIMULATOR_ID" log show --last 3m --style compact \
+          xcrun simctl spawn "$IOS_SIMULATOR_ID" log show --last 10m --style compact \
             --predicate 'process == "Runner" OR process == "installd" OR process == "SpringBoard"' > artifacts/ios-simulator-system.log
       - uses: actions/upload-artifact@v6
         if: always()
