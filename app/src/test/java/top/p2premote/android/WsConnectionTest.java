@@ -29,6 +29,54 @@ public class WsConnectionTest {
         return new JSONObject().put("type","p2p_notify").put("payload",new JSONObject().put("connection_id",connection).put("source_device_id",peer).put("data",new JSONObject().put("type","traversal").put("attempt_id",attempt).toString())).toString();
     }
 
+    @Test public void trainingSendRewritesFrameAndReturnsWithoutWaitingForAck() throws Exception {
+        java.util.List<String> sent = new java.util.ArrayList<>();
+        WsConnection ws = new WsConnection(new SessionStore(new TestPreferences().prefs), (tag,text) -> {});
+        try {
+            org.java_websocket.client.WebSocketClient client = new org.java_websocket.client.WebSocketClient(new java.net.URI("wss://example.invalid")) {
+                @Override public void onOpen(org.java_websocket.handshake.ServerHandshake h) {}
+                @Override public void onMessage(String m) {}
+                @Override public void onClose(int c, String r, boolean remote) {}
+                @Override public void onError(Exception ex) {}
+                @Override public boolean isOpen() { return true; }
+                @Override public void send(String text) { sent.add(text); }
+            };
+            ((java.util.concurrent.atomic.AtomicBoolean) field(ws, "connected")).set(true);
+            ((AtomicLong) field(ws, "socketGeneration")).set(3L);
+            Field socketField = WsConnection.class.getDeclaredField("webSocket");
+            socketField.setAccessible(true);
+            socketField.set(ws, client);
+
+            assertNull(ws.sendSignalWaitAck("conn-1", 42L, "m1", "grant-1", "nat_training:{\"version\":2}", 3L, 500L));
+            assertTrue(waiters(ws, "signalAcks").isEmpty());
+            assertEquals(1, sent.size());
+            JSONObject frame = new JSONObject(sent.get(0));
+            assertEquals("nat_training", frame.getString("type"));
+            JSONObject payload = frame.getJSONObject("payload");
+            assertEquals("conn-1", payload.getString("connection_id"));
+            assertEquals(42L, payload.getLong("target_device_id"));
+            assertEquals("training/m1", payload.getString("message_id"));
+            assertEquals("grant-1", payload.getString("access_grant"));
+            assertEquals("{\"version\":2}", payload.getString("data"));
+        } finally {shutdown(ws);}
+    }
+
+    @Test public void trainingAcknowledgementDoesNotConsumeSignalWaiter() throws Exception {
+        java.util.List<String> log = new java.util.ArrayList<>();
+        WsConnection ws = new WsConnection(new SessionStore(new TestPreferences().prefs), (tag,text) -> log.add(text));
+        try {
+            CompletableFuture<String> pending = new CompletableFuture<>();
+            WsConnectionTest.<String>waiters(ws,"signalAcks").put("m",pending);
+            JSONObject ack = new JSONObject().put("message_id","training/m").put("accepted",true);
+            message(ws,new JSONObject().put("type","p2p_notify_ack").put("payload",ack).toString());
+            assertFalse(pending.isDone());
+            assertFalse(log.toString().contains("unmatched"));
+            ack.put("accepted",false).put("error",new JSONObject().put("code","invalid_grant"));
+            message(ws,new JSONObject().put("type","p2p_notify_ack").put("payload",ack).toString());
+            assertTrue(log.toString().contains("invalid_grant"));
+        } finally {shutdown(ws);}
+    }
+
     @Test public void acknowledgementsResolveOnlyTheMatchingWaiterAndKeepStableRejectionCodes() throws Exception {
         WsConnection ws=new WsConnection(new SessionStore(new TestPreferences().prefs), (tag,text) -> {});
         try {

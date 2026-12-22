@@ -264,14 +264,18 @@ public final class WsConnection {
     /** Native signal sends preserve the actual rejection and obey their phase budget. */
     String sendSignalWaitAck(String connectionId, long targetDeviceId, String messageId,
                             String accessGrant, String data, long generation, long timeoutMillis) {
-        java.util.concurrent.CompletableFuture<String> future = new java.util.concurrent.CompletableFuture<>();
-        if (signalAcks.putIfAbsent(messageId, future) != null) return "duplicate_notify_message_id";
+        boolean training = data != null && data.startsWith("nat_training:");
+        java.util.concurrent.CompletableFuture<String> future = training ? null : new java.util.concurrent.CompletableFuture<>();
+        if (!training && signalAcks.putIfAbsent(messageId, future) != null) return "duplicate_notify_message_id";
         try {
             JSONObject payload = new JSONObject().put("connection_id", connectionId).put("target_device_id", targetDeviceId)
-                    .put("message_id", messageId).put("access_grant", accessGrant).put("data", data);
+                    .put("message_id", training ? "training/" + messageId : messageId)
+                    .put("access_grant", accessGrant)
+                    .put("data", training ? data.substring("nat_training:".length()) : data);
             synchronized (connectionLock) {
                 if (!connected.get() || generation != socketGeneration.get() || webSocket == null || !webSocket.isOpen()) return ErrorCodes.SignalSendDisconnected;
-                webSocket.send(new JSONObject().put("type", "p2p_notify").put("payload", payload).toString());
+                webSocket.send(new JSONObject().put("type", training ? "nat_training" : "p2p_notify").put("payload", payload).toString());
+                if (training) return null; // Keep the signal executor available for retries.
             }
             String result = future.get(Math.max(1, Math.min(5000, timeoutMillis)), TimeUnit.MILLISECONDS);
             return result.isEmpty() ? null : result;
@@ -281,7 +285,7 @@ public final class WsConnection {
             Thread.currentThread().interrupt(); return ErrorCodes.SignalReceiveCancelled;
         } catch (Exception error) {
             return ErrorCodes.SignalSendDisconnected;
-        } finally { signalAcks.remove(messageId, future); }
+        } finally { if (future != null) signalAcks.remove(messageId, future); }
     }
 
     // ============ 内部连接逻辑 ============
@@ -476,6 +480,10 @@ public final class WsConnection {
             if ("p2p_notify_ack".equals(type) && payload != null) {
                 String messageId = payload.optString("message_id", "");
                 boolean accepted = payload.optBoolean("accepted", false);
+                if (messageId.startsWith("training/")) {
+                    if (!accepted) debugLog.accept(TAG, "NAT training rejected: " + payload.optString("error"));
+                    return;
+                }
                 java.util.concurrent.CompletableFuture<Boolean> future = pendingAcks.remove(messageId);
                 java.util.concurrent.CompletableFuture<String> signalFuture = signalAcks.remove(messageId);
                 if (signalFuture != null) {

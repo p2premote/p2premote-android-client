@@ -50,6 +50,9 @@ impl Sender {
     }
 }
 impl WireSender for Sender {
+    fn supports_training(&self) -> bool {
+        true
+    }
     fn send(&self, data: String, deadline: Instant) -> SendFuture<'_> {
         Box::pin(async move {
             let id = self.next.fetch_add(1, Ordering::Relaxed);
