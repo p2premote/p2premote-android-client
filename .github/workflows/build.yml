@@ -76,7 +76,7 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/p2premote-punch-rs
           # 包含手机端所需的 WS 信令和 IPv6 可用性探测接口。
-          ref: 225106c6eeaca7db6650e63df01aee6e4372914b
+          ref: 0925dc41b4d0bc3a76724348e3033fb71a075a32
           path: p2premote-punch-rs
           token: ${{ env.CHECKOUT_TOKEN }}
 
@@ -276,7 +276,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: ${{ github.repository_owner }}/p2premote-punch-rs
-          ref: 225106c6eeaca7db6650e63df01aee6e4372914b
+          ref: 0925dc41b4d0bc3a76724348e3033fb71a075a32
           path: p2premote-punch-rs
           token: ${{ env.CHECKOUT_TOKEN }}
       - run: mv "$GITHUB_WORKSPACE/p2premote-punch-rs" "$GITHUB_WORKSPACE/../p2premote-punch-rs"
