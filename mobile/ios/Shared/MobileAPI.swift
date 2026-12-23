@@ -116,7 +116,7 @@ actor MobileAPI {
     func login(server: String, identifier: String, password: String, deviceName: String,
                systemVersion: String, version: String, uuid: String) async throws {
         let data = try await request(server, "/api/v1/auth/login", method: "POST",
-            body: ["identifier": identifier, "password": password]) as? [String: Any] ?? [:]
+            body: ["identifier": identifier, "password": password, "device_name": deviceName]) as? [String: Any] ?? [:]
         guard let access = data["access_token"] as? String, let refresh = data["refresh_token"] as? String else {
             throw MobileError(message: "登录响应缺少令牌")
         }
