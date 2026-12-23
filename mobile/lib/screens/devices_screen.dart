@@ -58,19 +58,31 @@ class _DevicesScreenState extends State<DevicesScreen> {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         children: [
-          // 顶部状态汇总（仅在在线心跳未连接时显示弱提示，正常态保持清爽）
+          // 顶部标题与在线计数（对齐桌面端“我的设备 (在线/总数)”样式）
           Row(
             children: [
               Expanded(
-                child: Text(
-                  strings.deviceSummary(
-                    allDevices.length,
-                    controller.onlineDeviceCount,
-                  ),
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: semantic.textSecondary,
+                child: Text.rich(
+                  TextSpan(
+                    children: [
+                      TextSpan(
+                        text: strings.myDevices,
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: semantic.textPrimary,
+                        ),
+                      ),
+                      TextSpan(
+                        text:
+                            ' (${controller.onlineDeviceCount}/${allDevices.length})',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: semantic.brand,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -79,6 +91,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                   label: strings.presenceSyncing,
                   foreground: semantic.warning,
                   background: semantic.warningSoft,
+                  compact: true,
                 ),
             ],
           ),
@@ -142,129 +155,187 @@ class _DevicesScreenState extends State<DevicesScreen> {
               ),
             )
           else
-            for (final device in visibleDevices)
-              _buildDeviceCard(context, strings, semantic, device),
+            SurfaceCard(
+              padding: const EdgeInsets.all(6),
+              child: Column(
+                children: [
+                  for (var i = 0; i < visibleDevices.length; i++) ...[
+                    _buildDeviceRow(
+                      context,
+                      strings,
+                      semantic,
+                      visibleDevices[i],
+                    ),
+                    if (i < visibleDevices.length - 1)
+                      const SizedBox(height: 4),
+                  ],
+                ],
+              ),
+            ),
         ],
       ),
     );
   }
 
-  Widget _buildDeviceCard(
+  Widget _buildDeviceRow(
     BuildContext context,
     AppStrings strings,
     MobileSemanticColors semantic,
     DeviceItem device,
   ) {
     final controller = widget.controller;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final isSelf = device.id == controller.status.deviceId;
     final isSelected = device.id == controller.selectedDeviceId;
-    final selectable =
-        !isSelf && !device.isMobile && !controller.tunnel.isActive && !controller.busy;
+    final isConnected = isSelected && controller.tunnel.isConnected;
+    final isConnecting =
+        isSelected && controller.tunnel.isActive && !controller.tunnel.isConnected;
+    final latency = isConnected ? controller.tunnel.latencyMs : null;
+    final selectable = !isSelf &&
+        !device.isMobile &&
+        !controller.tunnel.isActive &&
+        !controller.busy;
 
-    return SurfaceCard(
-      padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
-      borderColor: isSelected ? semantic.brand : null,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          InkWell(
-            borderRadius: BorderRadius.circular(12),
-            onTap: selectable
-                ? () => controller.selectTargetDevice(device)
-                : null,
-            child: Row(
-              children: [
-                PlatformIconBadge(
+    final rowBg = isSelected
+        ? semantic.brand.withOpacity(isDark ? 0.14 : 0.08)
+        : isSelf
+            ? semantic.surfaceSubtle.withOpacity(isDark ? 0.45 : 0.7)
+            : Colors.transparent;
+    final subtitleLeft = device.systemVersion.trim().isNotEmpty
+        ? device.systemVersion.trim()
+        : DeviceItem.platformLabel(device.platform);
+    final subtitleColor =
+        device.isOnline ? semantic.textSecondary : semantic.textMuted;
+
+    return Material(
+      color: rowBg,
+      borderRadius: BorderRadius.circular(8),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
+        onTap: selectable ? () => controller.selectTargetDevice(device) : null,
+        onLongPress: () =>
+            _showDeviceDetailsSheet(context, strings, semantic, device),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 11, 4, 11),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: PlatformIconBadge(
                   platform: device.platform,
-                  size: 44,
-                  dimmed: !device.isOnline,
+                  size: 26,
+                  plain: true,
+                  online: device.isOnline,
+                  connected: isConnected,
+                  connecting: isConnecting,
                 ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Flexible(
-                            child: Text(
-                              device.displayName(strings.unnamedDevice),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 15.5,
-                                fontWeight: FontWeight.w700,
-                                color: semantic.textPrimary,
-                              ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            device.displayName(strings.unnamedDevice),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                              color: device.isOnline
+                                  ? semantic.textPrimary
+                                  : semantic.textSecondary,
                             ),
                           ),
-                          if (isSelf) ...[
+                        ),
+                        if (isSelf) ...[
+                          const SizedBox(width: 6),
+                          StatusBadge(
+                            label: strings.thisDevice,
+                            foreground: semantic.brand,
+                            background: semantic.brandSoft,
+                            borderColor: semantic.brand.withOpacity(0.25),
+                            showDot: false,
+                            compact: true,
+                          ),
+                        ] else if (device.isMobile) ...[
+                          const SizedBox(width: 6),
+                          StatusBadge(
+                            label: strings.mobileOnlyTag,
+                            foreground: semantic.textMuted,
+                            background: semantic.surfaceSubtle,
+                            showDot: false,
+                            compact: true,
+                          ),
+                        ],
+                        if (isConnected) ...[
+                          const SizedBox(width: 8),
+                          Icon(Icons.circle, size: 7, color: semantic.success),
+                          const SizedBox(width: 4),
+                          Text(
+                            strings.connectedShort,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: semantic.success,
+                            ),
+                          ),
+                          if (latency != null) ...[
                             const SizedBox(width: 6),
-                            StatusBadge(
-                              label: strings.thisDevice,
-                              foreground: semantic.brand,
-                              background: semantic.brandSoft,
-                              showDot: false,
+                            Text(
+                              '$latency ms',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: latency > 300
+                                    ? semantic.danger
+                                    : latency > 100
+                                        ? semantic.warning
+                                        : semantic.textSecondary,
+                              ),
                             ),
                           ],
                         ],
-                      ),
-                      const SizedBox(height: 4),
-                      Row(
-                        children: [
-                          StatusBadge(
-                            label: device.isOnline
-                                ? strings.online
-                                : strings.offline,
-                            foreground: device.isOnline
-                                ? semantic.success
-                                : semantic.textMuted,
-                            background: device.isOnline
-                                ? semantic.successSoft
-                                : semantic.surfaceSubtle,
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            subtitleLeft,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: subtitleColor,
+                            ),
                           ),
+                        ),
+                        if (device.lanIp.trim().isNotEmpty) ...[
                           const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              DeviceItem.platformLabel(device.platform),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                color: semantic.textSecondary,
-                              ),
+                          Text(
+                            device.lanIp.trim(),
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: subtitleColor,
                             ),
                           ),
                         ],
-                      ),
-                    ],
-                  ),
+                      ],
+                    ),
+                  ],
                 ),
-                if (isSelected)
-                  Icon(Icons.check_circle_rounded,
-                      color: semantic.brand, size: 22),
-              ],
-            ),
-          ),
-          if (device.isMobile && !isSelf) ...[
-            const SizedBox(height: 8),
-            Text(
-              strings.mobileInitiatorOnly,
-              style: TextStyle(fontSize: 12, color: semantic.textMuted),
-            ),
-          ],
-          const SizedBox(height: 8),
-          const Divider(),
-          Row(
-            children: [
-              TextButton.icon(
-                onPressed: () =>
-                    _showDeviceDetailsSheet(context, strings, semantic, device),
-                icon: const Icon(Icons.info_outline_rounded, size: 17),
-                label: Text(strings.deviceDetails),
               ),
               if (!device.isOnline && device.wakeAvailable)
-                TextButton.icon(
+                IconButton(
+                  tooltip: strings.wakeDevice,
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.all(6),
+                  constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
                   onPressed: controller.busy
                       ? null
                       : () async {
@@ -275,12 +346,28 @@ class _DevicesScreenState extends State<DevicesScreen> {
                             );
                           }
                         },
-                  icon: const Icon(Icons.power_settings_new_rounded, size: 17),
-                  label: Text(strings.wakeDevice),
+                  icon: Icon(
+                    Icons.power_settings_new_rounded,
+                    size: 18,
+                    color: semantic.brand,
+                  ),
                 ),
+              IconButton(
+                tooltip: strings.deviceDetails,
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.all(6),
+                constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                onPressed: () =>
+                    _showDeviceDetailsSheet(context, strings, semantic, device),
+                icon: Icon(
+                  Icons.more_horiz_rounded,
+                  size: 19,
+                  color: semantic.textMuted,
+                ),
+              ),
             ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -346,6 +433,8 @@ class _DevicesScreenState extends State<DevicesScreen> {
               const SizedBox(height: 8),
               _detailRow(semantic, strings.systemVersion, device.systemVersion),
               _detailRow(semantic, strings.clientVersion, device.clientVersion),
+              if (device.lanIp.trim().isNotEmpty)
+                _detailRow(semantic, strings.lanIp, device.lanIp),
               _detailRow(semantic, strings.publicIp, device.publicIp),
               if (device.remoteAccess.enabled)
                 _detailRow(

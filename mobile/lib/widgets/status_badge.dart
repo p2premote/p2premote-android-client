@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-/// 语义化状态胶囊标签，支持前置状态点或图标。
+/// 语义化状态标签，对齐桌面端轻量圆角风格，支持前置状态点或图标。
 class StatusBadge extends StatelessWidget {
   const StatusBadge({
     super.key,
@@ -9,6 +9,9 @@ class StatusBadge extends StatelessWidget {
     required this.background,
     this.showDot = true,
     this.icon,
+    this.borderColor,
+    this.borderRadius = 5,
+    this.compact = false,
   });
 
   final String label;
@@ -16,14 +19,20 @@ class StatusBadge extends StatelessWidget {
   final Color background;
   final bool showDot;
   final IconData? icon;
+  final Color? borderColor;
+  final double borderRadius;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      padding: compact
+          ? const EdgeInsets.symmetric(horizontal: 6, vertical: 2)
+          : const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
       decoration: BoxDecoration(
         color: background,
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(borderRadius),
+        border: borderColor == null ? null : Border.all(color: borderColor!),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -33,22 +42,22 @@ class StatusBadge extends StatelessWidget {
             const SizedBox(width: 4),
           ] else if (showDot) ...[
             Container(
-              width: 7,
-              height: 7,
+              width: 6.5,
+              height: 6.5,
               decoration: BoxDecoration(
                 color: foreground,
                 shape: BoxShape.circle,
               ),
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 5),
           ],
           Text(
             label,
             style: TextStyle(
               color: foreground,
-              fontSize: 12,
+              fontSize: compact ? 11 : 12,
               fontWeight: FontWeight.w600,
-              height: 1.1,
+              height: 1.15,
             ),
           ),
         ],

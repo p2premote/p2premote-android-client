@@ -1,24 +1,52 @@
 import 'package:flutter/material.dart';
 
 import '../core/models/device.dart';
+import '../core/theme/app_theme.dart';
 
-/// 操作系统平台图标徽章，区分桌面与移动系统并提供统一视觉色彩。
+/// 操作系统平台图标徽章；plain 模式对齐桌面端无底色状态着色图标。
 class PlatformIconBadge extends StatelessWidget {
   const PlatformIconBadge({
     super.key,
     required this.platform,
     this.size = 42,
     this.dimmed = false,
+    this.plain = false,
+    this.online = true,
+    this.connected = false,
+    this.connecting = false,
   });
 
   final DevicePlatformKind platform;
   final double size;
   final bool dimmed;
+  final bool plain;
+  final bool online;
+  final bool connected;
+  final bool connecting;
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final style = _resolveStyle(platform, isDark);
+
+    if (plain) {
+      final semantic = context.colors;
+      final color = connecting
+          ? semantic.warning
+          : connected
+              ? semantic.success
+              : online
+                  ? semantic.online
+                  : semantic.textMuted;
+      return SizedBox(
+        width: size,
+        height: size,
+        child: Center(
+          child: Icon(style.icon, color: color, size: size * 0.86),
+        ),
+      );
+    }
+
     final fgColor = dimmed ? style.foreground.withOpacity(0.5) : style.foreground;
     final bgColor = dimmed ? style.background.withOpacity(0.55) : style.background;
 
@@ -27,9 +55,9 @@ class PlatformIconBadge extends StatelessWidget {
       height: size,
       decoration: BoxDecoration(
         color: bgColor,
-        borderRadius: BorderRadius.circular(size * 0.28),
+        borderRadius: BorderRadius.circular(size * 0.24),
       ),
-      child: Icon(style.icon, color: fgColor, size: size * 0.52),
+      child: Icon(style.icon, color: fgColor, size: size * 0.54),
     );
   }
 

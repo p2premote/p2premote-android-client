@@ -171,8 +171,11 @@ class AppStrings {
   String get noMatchingDevices =>
       isEnglish ? 'No matching devices' : '没有符合条件的设备';
   String get thisDevice => isEnglish ? 'This Device' : '本机';
+  String get myDevices => isEnglish ? 'My Devices' : '我的设备';
   String get online => isEnglish ? 'Online' : '在线';
   String get offline => isEnglish ? 'Offline' : '离线';
+  String get connectedShort => isEnglish ? 'Connected' : '已连接';
+  String get mobileOnlyTag => isEnglish ? 'Initiator' : '仅主控';
   String get mobileInitiatorOnly =>
       isEnglish ? 'Mobile devices initiate connections only' : '手机端仅支持主动发起连接';
   String get deviceDetails => isEnglish ? 'Details' : '设备详情';
@@ -182,6 +185,7 @@ class AppStrings {
       isEnglish ? 'Wake failed: $reason' : '唤醒失败：$reason';
   String get systemVersion => isEnglish ? 'OS Version' : '系统版本';
   String get clientVersion => isEnglish ? 'Client Version' : '客户端版本';
+  String get lanIp => isEnglish ? 'LAN IP' : '局域网 IP';
   String get publicIp => isEnglish ? 'Public IP' : '公网 IP';
   String get remoteAccess => isEnglish ? 'Remote Access' : '远程访问';
   String get deviceUuid => isEnglish ? 'Device UUID' : '设备 UUID';

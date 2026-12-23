@@ -11,6 +11,7 @@ class MobileSemanticColors extends ThemeExtension<MobileSemanticColors> {
     required this.textPrimary,
     required this.textSecondary,
     required this.textMuted,
+    required this.online,
     required this.success,
     required this.successSoft,
     required this.warning,
@@ -29,6 +30,7 @@ class MobileSemanticColors extends ThemeExtension<MobileSemanticColors> {
   final Color textPrimary;
   final Color textSecondary;
   final Color textMuted;
+  final Color online;
   final Color success;
   final Color successSoft;
   final Color warning;
@@ -47,11 +49,12 @@ class MobileSemanticColors extends ThemeExtension<MobileSemanticColors> {
     textPrimary: Color(0xff0f172a),
     textSecondary: Color(0xff475569),
     textMuted: Color(0xff94a3b8),
-    success: Color(0xff15803d),
-    successSoft: Color(0xffdcfce7),
-    warning: Color(0xffb45309),
+    online: Color(0xff0f766e),
+    success: Color(0xff0f7b0f),
+    successSoft: Color(0xffe6f4ea),
+    warning: Color(0xff9d5d00),
     warningSoft: Color(0xfffef3c7),
-    danger: Color(0xffdc2626),
+    danger: Color(0xffc42b1c),
     dangerSoft: Color(0xfffee2e2),
     info: Color(0xff0369a1),
     infoSoft: Color(0xffe0f2fe),
@@ -66,11 +69,12 @@ class MobileSemanticColors extends ThemeExtension<MobileSemanticColors> {
     textPrimary: Color(0xfff1f5f9),
     textSecondary: Color(0xff94a3b8),
     textMuted: Color(0xff64748b),
-    success: Color(0xff4ade80),
+    online: Color(0xff5eead4),
+    success: Color(0xff6ccb6c),
     successSoft: Color(0xff14532d),
-    warning: Color(0xfffbbf24),
+    warning: Color(0xfff2b544),
     warningSoft: Color(0xff451a03),
-    danger: Color(0xfff87171),
+    danger: Color(0xffff8a80),
     dangerSoft: Color(0xff450a0a),
     info: Color(0xff38bdf8),
     infoSoft: Color(0xff0c4a6e),
@@ -86,6 +90,7 @@ class MobileSemanticColors extends ThemeExtension<MobileSemanticColors> {
     Color? textPrimary,
     Color? textSecondary,
     Color? textMuted,
+    Color? online,
     Color? success,
     Color? successSoft,
     Color? warning,
@@ -104,6 +109,7 @@ class MobileSemanticColors extends ThemeExtension<MobileSemanticColors> {
       textPrimary: textPrimary ?? this.textPrimary,
       textSecondary: textSecondary ?? this.textSecondary,
       textMuted: textMuted ?? this.textMuted,
+      online: online ?? this.online,
       success: success ?? this.success,
       successSoft: successSoft ?? this.successSoft,
       warning: warning ?? this.warning,
@@ -128,6 +134,7 @@ class MobileSemanticColors extends ThemeExtension<MobileSemanticColors> {
       textPrimary: Color.lerp(textPrimary, other.textPrimary, t)!,
       textSecondary: Color.lerp(textSecondary, other.textSecondary, t)!,
       textMuted: Color.lerp(textMuted, other.textMuted, t)!,
+      online: Color.lerp(online, other.online, t)!,
       success: Color.lerp(success, other.success, t)!,
       successSoft: Color.lerp(successSoft, other.successSoft, t)!,
       warning: Color.lerp(warning, other.warning, t)!,

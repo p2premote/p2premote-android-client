@@ -50,6 +50,7 @@ class DeviceItem {
     required this.status,
     required this.systemVersion,
     required this.clientVersion,
+    this.lanIp = '',
     required this.publicIp,
     required this.wakeAvailable,
     required this.remoteAccess,
@@ -63,6 +64,7 @@ class DeviceItem {
   final String status;
   final String systemVersion;
   final String clientVersion;
+  final String lanIp;
   final String publicIp;
   final bool wakeAvailable;
   final RemoteAccessInfo remoteAccess;
@@ -78,6 +80,7 @@ class DeviceItem {
       status: '${map['status'] ?? ''}'.toLowerCase(),
       systemVersion: '${map['system_version'] ?? ''}',
       clientVersion: '${map['client_version'] ?? ''}',
+      lanIp: '${map['lan_ip'] ?? ''}',
       publicIp: '${map['public_ip'] ?? ''}',
       wakeAvailable: map['wake_available'] == true,
       remoteAccess: rawRemote is Map

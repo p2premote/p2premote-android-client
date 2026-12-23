@@ -172,7 +172,7 @@ public final class MobileActivity extends FlutterActivity {
                         .put("device_id", d.id).put("device_uuid", d.uuid).put("device_name", d.name)
                         .put("device_alias", d.alias).put("device_type", d.type).put("status", d.status)
                         .put("system_version", d.systemVersion).put("client_version", d.clientVersion)
-                        .put("public_ip", d.publicIp).put("wake_available", d.wakeAvailable)
+                        .put("lan_ip", d.lanIp).put("public_ip", d.publicIp).put("wake_available", d.wakeAvailable)
                         .put("remote_access", new JSONObject().put("protocol", d.remoteAccessProtocol)
                                 .put("enabled", d.remoteAccessEnabled).put("port", d.remoteAccessPort)));
                 return list;
