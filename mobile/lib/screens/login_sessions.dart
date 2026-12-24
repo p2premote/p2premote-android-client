@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import '../core/models/device.dart';
 import '../core/services/mobile_bridge.dart';
 import '../core/i18n/app_strings.dart';
+import '../widgets/platform_icon.dart';
 
 class LoginSessions extends StatefulWidget {
   const LoginSessions({super.key, required this.bridge});
@@ -48,6 +50,15 @@ class _LoginSessionsState extends State<LoginSessions> {
   String time(Map row) {
     final date = DateTime.tryParse(row['created_at'].toString())?.toLocal();
     return date == null ? '—' : date.toString().substring(0, 19);
+  }
+
+  String meta(Map row) {
+    final parts = <String>[];
+    final sys = (row['system_version'] ?? '').toString().trim();
+    final ip = (row['lan_ip'] ?? '').toString().trim();
+    if (sys.isNotEmpty) parts.add(sys);
+    if (ip.isNotEmpty) parts.add(ip);
+    return parts.join(' · ');
   }
 
   Future<void> confirm([Map? row]) async {
@@ -99,10 +110,29 @@ class _LoginSessionsState extends State<LoginSessions> {
                   itemBuilder: (context, index) {
                     final row = rows[index];
                     final current = row['current'] == true;
+                    final info = meta(row);
+                    final type = (row['device_type'] ?? '').toString();
+                    final sys = (row['system_version'] ?? '').toString();
+                    final hasPlatform =
+                        type.trim().isNotEmpty || sys.trim().isNotEmpty;
                     return ListTile(
+                      leading: hasPlatform
+                          ? PlatformIconBadge(
+                              platform: DeviceItem.detectPlatform(type, sys),
+                              size: 26,
+                              plain: true,
+                              online: true,
+                            )
+                          : null,
                       title: Text(name(row),
                           maxLines: 2, overflow: TextOverflow.ellipsis),
-                      subtitle: Text('${s.sessionsTime}\n${time(row)}'),
+                      subtitle: Text(
+                        info.isEmpty
+                            ? '${s.sessionsTime}\n${time(row)}'
+                            : '$info\n${s.sessionsTime} · ${time(row)}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
                       isThreeLine: true,
                       trailing: current
                           ? Text(s.sessionsHere,

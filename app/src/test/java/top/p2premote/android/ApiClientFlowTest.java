@@ -58,6 +58,23 @@ public class ApiClientFlowTest {
         }
     }
 
+    @Test public void revokeSessionSupportsDeviceTargetsAndRejectsInvalidIds() throws Exception {
+        Harness h = new Harness();
+        h.login();
+        h.data(new JSONObject().put("revoked", 2));
+        h.client.revokeSession("device:123");
+        assertEquals("https://unit.invalid/api/v1/auth/sessions/device:123/revoke", h.urls.get(0).toString());
+
+        h.data(new JSONObject().put("revoked", 1));
+        h.client.revokeSession("550e8400-e29b-41d4-a716-446655440000");
+        assertEquals("https://unit.invalid/api/v1/auth/sessions/550e8400-e29b-41d4-a716-446655440000/revoke", h.urls.get(1).toString());
+
+        for (String invalid : new String[]{"", "device:", "device:0", "device:-1", "device:abc", "../others"}) {
+            assertThrows(IllegalArgumentException.class, () -> h.client.revokeSession(invalid));
+        }
+        assertEquals(2, h.urls.size());
+    }
+
     @Test public void versionPolicyAndHttpErrorsRemainDistinct() throws Exception {
         Harness h=new Harness();h.data(new JSONObject().put("latest_version","1.14.0").put("min_supported_version","1.13.0"));
         assertNotNull(h.client.getClientVersionPolicy("https://unit.invalid"));

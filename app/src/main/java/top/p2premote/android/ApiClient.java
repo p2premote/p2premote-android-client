@@ -301,7 +301,17 @@ final class ApiClient {
     }
 
     void revokeSession(String id) throws Exception {
-        if (!"others".equals(id) && !"current".equals(id)) java.util.UUID.fromString(id);
+        if (id == null) throw new IllegalArgumentException("missing session id");
+        if (!"others".equals(id) && !"current".equals(id)) {
+            if (id.startsWith("device:")) {
+                String raw = id.substring("device:".length());
+                if (!raw.matches("[1-9][0-9]*") || Long.parseLong(raw) <= 0) {
+                    throw new IllegalArgumentException("invalid device session id: " + id);
+                }
+            } else {
+                java.util.UUID.fromString(id);
+            }
+        }
         authedRequest(sessionStore.require(), "POST", "/api/v1/auth/sessions/" + id + "/revoke", new JSONObject());
     }
 
