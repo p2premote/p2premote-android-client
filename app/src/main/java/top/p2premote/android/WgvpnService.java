@@ -170,11 +170,11 @@ public final class WgvpnService extends VpnService {
     private static final int SPEED_TEST_DURATION_SEC = 6;
     private static final int SPEED_TEST_PING_COUNT = 5;
     /**
-     * 测速总超时。正常一轮 ≈ 5 次 RTT + 两个方向各 SPEED_TEST_DURATION_SEC(6s)
-     * + 控制消息往返 ≈ 20s（对齐桌面 speed_test.rs：单方向上限 6+15s）。
-     * 取 30s = 正常时长 + 50% 余量；更长的等待本身就是异常，应尽快反馈。
+     * 测速总超时。单方向上限对齐桌面 speed_test.rs（6s 测速 + 15s 余量 = 21s），
+     * 双方向合计上限 42s，加上 5 次 RTT 与两次 SpeedStart/SpeedReady 握手，取 60s
+     * 避免高延迟移动网络下正常测速被提前截断。
      */
-    private static final int SPEED_TEST_TOTAL_TIMEOUT_SEC = 30;
+    private static final int SPEED_TEST_TOTAL_TIMEOUT_SEC = 60;
     /** 服务端业务错误码：设备不在线（response.CodeDeviceOffline）。 */
     private static final int CODE_DEVICE_OFFLINE = 1054;
 
@@ -1808,16 +1808,9 @@ public final class WgvpnService extends VpnService {
                     if (remoteSpeedRequestId != null) {
                         handleRemoteSpeedTest(in, out, remoteSpeedRequestId, session);
                     }
-                    // 等待下一个心跳周期（sleep 5s，可被 stop 唤醒）
-                    long deadline = System.currentTimeMillis() + HEALTH_PING_INTERVAL_SEC * 1000L;
-                    while (healthController.isCurrent(session) && System.currentTimeMillis() < deadline) {
-                        try {
-                            Thread.sleep(Math.min(500L, deadline - System.currentTimeMillis()));
-                        } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
-                            break;
-                        }
-                    }
+                    // 等待下一个心跳周期（5s），收到测速请求或停止信号时立即唤醒。
+                    healthController.waitForNextHeartbeatOrSpeedTest(
+                            session, HEALTH_PING_INTERVAL_SEC * 1000L);
                 }
             } catch (Exception e) {
                 if (healthController.isCurrent(session)) {
@@ -2009,7 +2002,8 @@ public final class WgvpnService extends VpnService {
                                         HealthSessionController.Session session) throws Exception {
         long totalLatencyMs = 0;
         for (int i = 0; i < SPEED_TEST_PING_COUNT; i++) {
-            long nonce = System.nanoTime();
+            // 桌面端 SpeedPing.nonce 按无符号 u64 反序列化，必须保证非负。
+            long nonce = System.nanoTime() & Long.MAX_VALUE;
             long startedAt = System.nanoTime();
             HealthFrameCodec.write(out,
                     "{\"t\":\"SpeedPing\",\"c\":{\"nonce\":" + nonce + "}}");

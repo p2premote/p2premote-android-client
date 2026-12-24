@@ -460,6 +460,38 @@ public final class HealthSessionControllerTest {
         assertNotNull(c.tryBeginSpeedTest(a));
     }
 
+    @Test
+    public void waitForNextHeartbeatWakesImmediatelyWhenSpeedTestOffered() throws Exception {
+        HealthSessionController c = new HealthSessionController(System::currentTimeMillis);
+        HealthSessionController.Session a = armedInstall(c, 1);
+        long startedAt = System.nanoTime();
+        Thread waiter = new Thread(() -> c.waitForNextHeartbeatOrSpeedTest(a, 5_000L));
+        waiter.start();
+        Thread.sleep(50L);
+        Object req = new Object();
+        assertTrue(c.offerSpeedTest(req, a));
+        waiter.join(1_000L);
+        long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L;
+        assertFalse("等待线程应在测速入队后立即唤醒", waiter.isAlive());
+        assertTrue("唤醒耗时应远小于心跳间隔，实际=" + elapsedMs + "ms", elapsedMs < 1_000L);
+        assertSame(req, c.claimSpeedTest(a));
+    }
+
+    @Test
+    public void waitForNextHeartbeatWakesImmediatelyWhenSessionStopped() throws Exception {
+        HealthSessionController c = new HealthSessionController(System::currentTimeMillis);
+        HealthSessionController.Session a = armedInstall(c, 1);
+        long startedAt = System.nanoTime();
+        Thread waiter = new Thread(() -> c.waitForNextHeartbeatOrSpeedTest(a, 5_000L));
+        waiter.start();
+        Thread.sleep(50L);
+        c.beginStop();
+        waiter.join(1_000L);
+        long elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L;
+        assertFalse("等待线程应在会话停止后立即唤醒", waiter.isAlive());
+        assertTrue("停止唤醒耗时应远小于心跳间隔，实际=" + elapsedMs + "ms", elapsedMs < 1_000L);
+    }
+
     // ---- beginStop 原子捕获 / 复位 / 时钟 ----
 
     @Test

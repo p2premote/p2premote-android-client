@@ -407,8 +407,39 @@ final class HealthSessionController {
             }
             pendingSpeedTest = request;
             pendingSpeedTestSession = boundSession;
+            // 立即唤醒正在等待下一心跳周期的健康线程，避免测速启动空等最多 5 秒。
+            lock.notifyAll();
             return true;
         }
+    }
+
+    /**
+     * 等待下一心跳周期；期间若有绑定到本会话的待认领测速请求或会话被停止，
+     * 立即返回，不再空等完整个心跳间隔。
+     */
+    void waitForNextHeartbeatOrSpeedTest(Session candidate, long intervalMs) {
+        if (intervalMs <= 0) {
+            return;
+        }
+        long deadlineMs = elapsedClock.getAsLong() + intervalMs;
+        synchronized (lock) {
+            while (isCurrentLocked(candidate) && !hasPendingSpeedTestLocked(candidate)) {
+                long remainingMs = deadlineMs - elapsedClock.getAsLong();
+                if (remainingMs <= 0) {
+                    return;
+                }
+                try {
+                    lock.wait(Math.min(500L, remainingMs));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+    }
+
+    private boolean hasPendingSpeedTestLocked(Session candidate) {
+        return pendingSpeedTest != null && pendingSpeedTestSession == candidate;
     }
 
     /**
@@ -505,6 +536,7 @@ final class HealthSessionController {
         handshakeReady = false;
         speedTestRunning = false;
         activeSpeedTestHandle = null;
+        lock.notifyAll();
         return new StopTargets(current, thread, captured, pendingRequest);
     }
 
