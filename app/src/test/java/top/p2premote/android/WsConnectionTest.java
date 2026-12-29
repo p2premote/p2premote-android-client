@@ -116,4 +116,71 @@ public class WsConnectionTest {
             assertTrue(waiters(ws,"pendingAcks").isEmpty());assertTrue(waiters(ws,"signalAcks").isEmpty());assertTrue(((AtomicLong)field(ws,"lifecycleGeneration")).get()>generation);
         } finally {shutdown(ws);}
     }
+
+    @Test public void waitForSignalReadyReturnsImmediatelyWhenConnectedAndWakesOnPongOrCancel() throws Exception {
+        WsConnection ws = new WsConnection(new SessionStore(new TestPreferences().prefs), (tag, text) -> {});
+        try {
+            // 未连接且已取消时应立即返回 false
+            assertFalse(ws.waitForSignalReady(null, 5_000L, () -> true));
+
+            // 已连接时直接返回 true
+            ((java.util.concurrent.atomic.AtomicBoolean) field(ws, "connected")).set(true);
+            assertTrue(ws.waitForSignalReady(null, 100L, () -> false));
+
+            // 模拟等待期间收到首次协议 Pong 唤醒
+            ((java.util.concurrent.atomic.AtomicBoolean) field(ws, "connected")).set(false);
+            Field waitingField = WsConnection.class.getDeclaredField("waitingPingSequence");
+            waitingField.setAccessible(true);
+            waitingField.setLong(ws, 7L);
+            Method acceptPong = WsConnection.class.getDeclaredMethod("acceptProtocolPong", java.nio.ByteBuffer.class);
+            acceptPong.setAccessible(true);
+            Thread pongThread = new Thread(() -> {
+                try {
+                    Thread.sleep(60L);
+                    java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(Long.BYTES).putLong(7L);
+                    buf.flip();
+                    acceptPong.invoke(ws, buf);
+                } catch (Exception ignored) {}
+            });
+            pongThread.start();
+            assertTrue(ws.waitForSignalReady(null, 2_000L, () -> false));
+            pongThread.join(1_000L);
+        } finally { shutdown(ws); }
+    }
+
+    @Test public void sendNotifyWaitAckErrorDistinguishesDisconnectedFromRejectedAndAccepted() throws Exception {
+        WsConnection ws = new WsConnection(new SessionStore(new TestPreferences().prefs), (tag, text) -> {});
+        try {
+            // 未连接时返回 SignalSendDisconnected（可等待重连后跨 attempt 重试）
+            assertEquals(ErrorCodes.SignalSendDisconnected,
+                    ws.sendNotifyWaitAckError("conn", 42L, "m1", "grant", "{}"));
+
+            // 模拟已连接 socket，验证 accepted=false 返回 SignalSendRejected，accepted=true 返回 null
+            org.java_websocket.client.WebSocketClient client = new org.java_websocket.client.WebSocketClient(new java.net.URI("wss://example.invalid")) {
+                @Override public void onOpen(org.java_websocket.handshake.ServerHandshake h) {}
+                @Override public void onMessage(String m) {}
+                @Override public void onClose(int c, String r, boolean remote) {}
+                @Override public void onError(Exception ex) {}
+                @Override public boolean isOpen() { return true; }
+                @Override public void send(String text) {
+                    try {
+                        String mid = new JSONObject(text).getJSONObject("payload").getString("message_id");
+                        boolean ok = "m-ok".equals(mid);
+                        message(ws, new JSONObject().put("type", "p2p_notify_ack")
+                                .put("payload", new JSONObject().put("message_id", mid).put("accepted", ok)).toString());
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            };
+            ((java.util.concurrent.atomic.AtomicBoolean) field(ws, "connected")).set(true);
+            Field socketField = WsConnection.class.getDeclaredField("webSocket");
+            socketField.setAccessible(true);
+            socketField.set(ws, client);
+
+            assertEquals(ErrorCodes.SignalSendRejected,
+                    ws.sendNotifyWaitAckError("conn", 42L, "m-rej", "grant", "{}"));
+            assertNull(ws.sendNotifyWaitAckError("conn", 42L, "m-ok", "grant", "{}"));
+        } finally { shutdown(ws); }
+    }
 }

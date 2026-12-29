@@ -64,6 +64,8 @@ public final class WsConnection {
     private final ApiClient apiClient;
     /** socket 替换和 stop 关闭必须原子，防止停止后迟到任务重新挂上连接。 */
     private final Object connectionLock = new Object();
+    /** 等待 WS 心跳确认就绪时的条件通知锁。 */
+    private final Object readyLock = new Object();
 
     private volatile WebSocketClient webSocket;
     private final AtomicLong socketGeneration = new AtomicLong(0);
@@ -157,6 +159,88 @@ public final class WsConnection {
         return connected.get();
     }
 
+    /**
+     * 等待 WS 信令通道就绪（对齐桌面端 ws.rs::wait_for_tunnel_signal）。
+     *
+     * 若尚未启动则用 session 启动；若正处于指数退避等待则取消退避并立即重连，
+     * 避免手机切回前台或弱网恢复后白白等待长达 60s 的退避定时器。
+     *
+     * @return true=已完成协议 Pong 确认；false=超时或被取消
+     */
+    boolean waitForSignalReady(Session session, long timeoutMs,
+                               java.util.function.BooleanSupplier cancelled) {
+        if (connected.get()) {
+            return true;
+        }
+        if (cancelled != null && cancelled.getAsBoolean()) {
+            return false;
+        }
+        if (!running.get()) {
+            if (session != null) {
+                start(session);
+            }
+        } else {
+            triggerReconnectNow();
+        }
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
+        while (!connected.get()) {
+            if ((cancelled != null && cancelled.getAsBoolean())
+                    || Thread.currentThread().isInterrupted()) {
+                return false;
+            }
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+            if (remainingMs <= 0L) {
+                return connected.get();
+            }
+            // 若在等待期间前一次连接失败又进入了退避定时器，重新唤醒一次立即重连。
+            triggerReconnectNow();
+            synchronized (readyLock) {
+                if (connected.get()) {
+                    return true;
+                }
+                if (cancelled != null && cancelled.getAsBoolean()) {
+                    return false;
+                }
+                try {
+                    readyLock.wait(Math.min(200L, remainingMs));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 若当前正处于断线退避等待中，取消退避并立即触发重连。
+     * 仅在成功取消待执行退避任务时才提交新连接，避免冲掉正在进行的握手。
+     */
+    private void triggerReconnectNow() {
+        if (!running.get() || connected.get()) {
+            return;
+        }
+        boolean cancelledPending = false;
+        synchronized (heartbeatLock) {
+            if (reconnectFuture != null && !reconnectFuture.isDone() && reconnectFuture.cancel(false)) {
+                reconnectFuture = null;
+                cancelledPending = true;
+            }
+        }
+        if (cancelledPending) {
+            reconnectAttempt = 0;
+            long generation = lifecycleGeneration.get();
+            debugLog.accept(TAG, "waking up WebSocket reconnect immediately for tunnel signal");
+            connectionExecutor.execute(() -> connectInternal(generation));
+        }
+    }
+
+    private void notifyReadyWaiters() {
+        synchronized (readyLock) {
+            readyLock.notifyAll();
+        }
+    }
+
     /** 最近一次广播的状态（PresenceService 读取做通知栏展示）。 */
     String activeState() {
         return activeState;
@@ -197,6 +281,7 @@ public final class WsConnection {
         }
         pendingAcks.clear();
         cancelSignalWaiters();
+        notifyReadyWaiters();
     }
 
     /**
@@ -222,9 +307,23 @@ public final class WsConnection {
      */
     public boolean sendNotifyWaitAck(String connectionId, long targetDeviceId,
                                      String messageId, String accessGrant, String data) {
-        if (!connected.get() || webSocket == null) {
-            Log.w(TAG, "sendNotify: not connected");
-            return false;
+        return sendNotifyWaitAckError(connectionId, targetDeviceId, messageId, accessGrant, data) == null;
+    }
+
+    /**
+     * 发送 p2p_notify 并同步等待服务端 ack，保留精确的失败错误码：
+     * - null：服务端确认 accepted=true
+     * - SignalSendDisconnected：WS 未连接、socket 关闭或发送异常
+     * - SignalSendTimeout：等待服务端 ack 超时（可跨 attempt 重试）
+     * - SignalSendRejected：服务端明确返回 accepted=false（不可重试）
+     * - SignalReceiveCancelled：等待线程被中断
+     */
+    String sendNotifyWaitAckError(String connectionId, long targetDeviceId,
+                                  String messageId, String accessGrant, String data) {
+        WebSocketClient socket = webSocket;
+        if (!connected.get() || socket == null) {
+            debugLog.accept(TAG, "sendNotify: not connected");
+            return ErrorCodes.SignalSendDisconnected;
         }
         try {
             // 构造 p2p_notify 消息体（对齐桌面 ws.rs WsSendType::P2PNotify）
@@ -241,21 +340,31 @@ public final class WsConnection {
             java.util.concurrent.CompletableFuture<Boolean> future = new java.util.concurrent.CompletableFuture<>();
             pendingAcks.put(messageId, future);
 
-            if (!webSocket.isOpen()) {
+            if (!socket.isOpen()) {
                 pendingAcks.remove(messageId);
-                Log.w(TAG, "sendNotify: socket closed");
-                return false;
+                debugLog.accept(TAG, "sendNotify: socket closed");
+                return ErrorCodes.SignalSendDisconnected;
             }
-            webSocket.send(msg.toString());
+            socket.send(msg.toString());
             try {
-                return future.get(NOTIFY_ACK_TIMEOUT_SEC, TimeUnit.SECONDS);
+                boolean accepted = future.get(NOTIFY_ACK_TIMEOUT_SEC, TimeUnit.SECONDS);
+                if (accepted) {
+                    return null;
+                }
+                return connected.get() ? ErrorCodes.SignalSendRejected : ErrorCodes.SignalSendDisconnected;
+            } catch (java.util.concurrent.TimeoutException e) {
+                debugLog.accept(TAG, "sendNotify ack wait timed out");
+                return ErrorCodes.SignalSendTimeout;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return ErrorCodes.SignalReceiveCancelled;
             } catch (Exception e) {
-                Log.w(TAG, "sendNotify ack wait failed: " + e.getMessage());
-                return false;
+                debugLog.accept(TAG, "sendNotify ack wait failed: " + e.getMessage());
+                return ErrorCodes.SignalSendDisconnected;
             }
         } catch (Exception e) {
-            Log.e(TAG, "sendNotify error", e);
-            return false;
+            debugLog.accept(TAG, "sendNotify error: " + e.getMessage());
+            return ErrorCodes.SignalSendDisconnected;
         } finally {
             pendingAcks.remove(messageId);
         }
@@ -419,6 +528,7 @@ public final class WsConnection {
             }
         }
         if (firstConfirmation) {
+            notifyReadyWaiters();
             updateState(PresenceService.STATE_CONNECTED);
             Log.i(TAG, "first protocol pong received, connection confirmed");
         } else {

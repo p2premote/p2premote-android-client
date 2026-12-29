@@ -131,7 +131,10 @@ public final class WgvpnService extends VpnService {
     private static final String WGVPN_CIDR_PREFIX = "100.99.71.";
     private static final int WGVPN_MTU = 1280;
     private static final int WG_LISTEN_PORT = 51820;
-    private static final int WG_HANDSHAKE_TIMEOUT_SEC = 15;
+    /** WireGuard 握手超时（秒），对齐桌面端 core/src/p2p/wgvpn_flow.rs::WIREGUARD_HANDSHAKE_TIMEOUT。 */
+    private static final int WG_HANDSHAKE_TIMEOUT_SEC = 30;
+    /** 建链前等待 WS 信令通道就绪超时（毫秒），对齐桌面端 ws.rs::wait_for_tunnel_signal。 */
+    private static final long WS_SIGNAL_READY_TIMEOUT_MS = 15_000L;
     private static final int EXCHANGE_TIMEOUT_SEC = 60;
     /** gonc UDP 打洞总超时。对齐桌面端（gonc 已支持循环重试到超时），45s 偏小会限制重试次数。 */
     private static final int UDP_TUNNEL_TIMEOUT_SEC = 100;
@@ -902,7 +905,15 @@ public final class WgvpnService extends VpnService {
             WsConnection attemptWs = null;
             String activeAttemptId = null;
             boolean attemptStarted = false;
+            boolean peerReportedFailure = false;
             TraversalClient traversal = null;
+            // 跨 attempt 累计诊断信息，供最终 p2p/end 上报和失败提示使用。
+            String lastLocalNat = "";
+            String lastRemoteNat = "";
+            String lastTraversalPlan = "";
+            String lastTraversalSelection = "";
+            String lastSelectedNetwork = "";
+            java.util.List<String> allAttemptedNetworks = new java.util.ArrayList<>();
             // p2p/end 任务耗时：单调时钟，从任务开始到最终结果（成功/失败/取消）。
             final long startedAtMs = android.os.SystemClock.elapsedRealtime();
             ConnectionPreferences connectionPreferences = ConnectionPreferences.load(this);
@@ -941,10 +952,16 @@ public final class WgvpnService extends VpnService {
                             accountGeneration, privateKeyHex, publicKeyHex);
                 }
 
+                // 建链前先等待 WS 信令通道就绪（对齐桌面端 active_jobs.rs::wait_for_tunnel_signal），
+                // 避免刚切回前台或弱网重连窗口立刻因 WS 未就绪或本机离线（code=1054）失败。
+                WsConnection ws = WsConnection.get(this);
+                attemptWs = ws;
+                waitForWsSignalReady(ws, session, expectedGeneration, "");
+
                 // 向服务端发起 p2p/open 鉴权（新协议，返回 connection_id/access_grant）
                 emitProgress(expectedGeneration, TunnelState.PREPARING, "正在向服务端申请隧道", "", "", "");
                 String clientJobId = ApiClient.buildClientJobId(targetDeviceId);
-                opened = openP2PWithRetry(clientJobId, targetItem);
+                opened = openP2PWithRetry(clientJobId, targetItem, expectedGeneration);
                 ensureStartGeneration(expectedGeneration);
                 if (opened.connectionId.isEmpty() || opened.accessGrant.isEmpty()) {
                     throw new AppException(ErrorCodes.NativeDecodeInvalidPayload, "p2p/open 未返回有效的 connection_id 或 access_grant");
@@ -956,330 +973,431 @@ public final class WgvpnService extends VpnService {
                 targetItem = targetItem.withRemoteAccess(
                         opened.targetRemoteProtocol, true, opened.targetRdpPort);
 
-                // 客户端生成 punch_token + attempt_id（新协议下 token 由客户端生成）
-                String punchToken = ApiClient.buildPunchToken(session.deviceId, targetDeviceId);
-                String attemptId = ApiClient.buildAttemptId(targetDeviceId, 1);
-                activeAttemptId = attemptId;
-                Log.i(TAG, "generated attempt_id=" + attemptId);
+                // 手动建链启用跨 attempt 自动重试（对齐桌面端 active_jobs.rs）；
+                // 自动网络恢复由外层 NetworkRecoveryPolicy 管理重试次数，避免两层叠加。
+                final int maxAttempts = automaticRecovery ? 1 : TunnelAttemptRetryPolicy.MANUAL_MAX_ATTEMPTS;
+                final int reportedMaxAttempts = automaticRecovery ? NETWORK_RECOVERY_MAX_ATTEMPTS : maxAttempts;
+                final int baseRecoveryAttempt = automaticRecovery
+                        ? Math.max(1, networkRecovery.currentAttempt(expectedGeneration)) : 1;
+                TunnelResult connectedTunnelResult = null;
 
-                // 通过 WS 发 p2p_notify(attempt_start) 给被动端，等服务端 ack
-                emitProgress(expectedGeneration, TunnelState.EXCHANGING, "正在通知对端准备隧道", "", "", "");
-                WsConnection ws = WsConnection.get(this);
-                attemptWs = ws;
-                traversal = new TraversalClient(ws, opened, targetDeviceId, attemptId,
-                        connectionPreferences, this::underlyingIpv6Available, () -> ensureStartGeneration(expectedGeneration));
-                activeTraversal = traversal;
-                if (!ws.isConnected()) {
-                    throw new AppException(ErrorCodes.SignalSendDisconnected, "WebSocket 未连接，无法发送打洞信令");
-                }
-                // 注册被动端回应监听（attempt_ready、审批事件、attempt_failed）。
-                // approval_required 只表示“需要审批”，最终等待必须由
-                // approval_granted/denied/timeout 释放。
-                final java.util.concurrent.CountDownLatch readyLatch = new java.util.concurrent.CountDownLatch(1);
-                final java.util.concurrent.CountDownLatch approvalDecisionLatch = new java.util.concurrent.CountDownLatch(1);
-                final String[] readyResult = {"timeout", ""};
-                final AtomicReference<AppException> readyFailure = new AtomicReference<>();
-                final int[] readyRdpPort = {0};
-                final AtomicBoolean approvalRequired = new AtomicBoolean(false);
-                final AtomicReference<String> approvalResult = new AtomicReference<>("pending");
-                ws.setPeerNotifyListener((type, aid, rdpPort, approvalRequiredFromReady, expiresAt, error) -> {
-                    if (!attemptId.equals(aid)) {
-                        return;  // 忽略非本次 attempt 的回应
-                    }
-                    if ("attempt_ready".equals(type)) {
-                        readyResult[0] = type;
-                        readyRdpPort[0] = rdpPort;
-                        // attempt_ready 是审批要求的权威来源；OR 保留极端情况下
-                        // 先收到 approval_required 再收到 ready 的 fail-safe 状态。
-                        approvalRequired.compareAndSet(false, approvalRequiredFromReady);
-                        readyLatch.countDown();
-                    } else if ("approval_required".equals(type)) {
-                        approvalRequired.set(true);
-                        Log.i(TAG, "approval_required received: expiresAt=" + expiresAt);
-                        // 这里只记录要求，不释放最终审批等待。
-                    } else if ("approval_granted".equals(type)
-                            || "approval_denied".equals(type)
-                            || "approval_timeout".equals(type)) {
-                        approvalResult.set(type);
-                        approvalDecisionLatch.countDown();
-                    } else {
-                        readyResult[0] = type;
-                        readyFailure.set(error);
-                        readyResult[1] = error != null ? error.getMessage() : "unknown";
-                        readyLatch.countDown();
-                    }
-                });
+                for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                    final int reportedAttempt = automaticRecovery ? baseRecoveryAttempt : attempt;
+                    final String attemptSuffix = TunnelAttemptRetryPolicy.attemptSuffix(attempt, maxAttempts);
+                    activeAttemptId = null;
+                    attemptStarted = false;
+                    peerReportedFailure = false;
+                    traversal = null;
 
-                // 构造 attempt_start 消息体（嵌套 JSON 字符串，对齐桌面 P2PAttemptMessage::AttemptStart）
-                // 必须带上来源用户和设备展示信息；被动桌面端按 source_device_name
-                // 显示连接方设备名，缺失时只能退化为「设备 #<id>」。
-                // 对齐桌面 active_jobs.rs 的 P2PAttemptMessage::AttemptStart 构造。
-                JSONObject attemptData = new JSONObject();
-                attemptData.put("type", "attempt_start");
-                attemptData.put("protocol_version", 1);
-                attemptData.put("error_contract_version", ErrorCodes.CONTRACT_VERSION);
-                attemptData.put("client_job_id", clientJobId);
-                attemptData.put("attempt_id", attemptId);
-                attemptData.put("attempt", 1);
-                attemptData.put("max_attempts", 3);
-                attemptData.put("punch_token", punchToken);
-                attemptData.put("source_user_id", opened.sourceUserId);
-                attemptData.put("source_username", opened.sourceUsername);
-                attemptData.put("source_email", opened.sourceEmail);
-                attemptData.put("source_device_name", DeviceIdentity.deviceName());
-                attemptData.put("source_device_alias", "");
-                attemptData.put("traversal_negotiation", traversal.negotiation());
-                attemptData.put("signal_transport", traversal.transportOffer());
+                    try {
+                        ensureStartGeneration(expectedGeneration);
+                        waitForWsSignalReady(ws, session, expectedGeneration, attemptSuffix);
 
-                String notifyMessageId = ApiClient.buildMessageId();
-                boolean acked = ws.sendNotifyWaitAck(
-                        opened.connectionId, targetDeviceId, notifyMessageId,
-                        opened.accessGrant, attemptData.toString());
-                ensureStartGeneration(expectedGeneration);
-                if (!acked) {
-                    ws.setPeerNotifyListener(null);
-                    throw new AppException(ErrorCodes.SignalSendRejected, "打洞信令发送失败或被服务端拒绝");
-                }
-                attemptStarted = true;
-                Log.i(TAG, "p2p_notify acked, waiting attempt_ready");
+                        // 客户端生成 punch_token + attempt_id（每次 attempt 独立生成，对齐桌面端）
+                        String punchToken = ApiClient.buildPunchToken(session.deviceId, targetDeviceId);
+                        String attemptId = ApiClient.buildAttemptId(targetDeviceId, reportedAttempt);
+                        activeAttemptId = attemptId;
+                        Log.i(TAG, "generated attempt_id=" + attemptId
+                                + " (" + reportedAttempt + "/" + reportedMaxAttempts + ")");
 
-                // 等待被动端 attempt_ready（≤30 秒）
-                emitProgress(expectedGeneration, TunnelState.EXCHANGING, "正在等待对端就绪", "", "", "");
-                if (!readyLatch.await(PEER_READY_TIMEOUT_SEC, TimeUnit.SECONDS)) {
-                    ws.setPeerNotifyListener(null);
-                    // 超时后通知被动端取消本次 attempt，避免被动端空等（对齐桌面 AttemptCancel）。
-                    sendAttemptCancel(ws, opened, targetDeviceId, attemptId, "peer_prepare_timeout");
-                    throw new AppException(ErrorCodes.ConnectionPeerPrepareTimeout, "等待对端准备超时（" + PEER_READY_TIMEOUT_SEC + " 秒）");
-                }
-                ensureStartGeneration(expectedGeneration);
-                if (!"attempt_ready".equals(readyResult[0])) {
-                    if (readyFailure.get() != null) throw readyFailure.get();
-                    throw new AppException(ErrorCodes.ConnectionPeerPrepareRejected, "对端准备失败：" + readyResult[1]);
-                }
-                traversal.negotiated(); // Explicit malformed versions must fail before key exchange.
-                traversal.configureSignal(session.deviceId, punchToken);
-                Log.i(TAG, "attempt_ready received: rdp_port=" + readyRdpPort[0] + ", starting gonc exchange");
-                DiagLog.i(TAG, "attempt_ready rdp_port=" + readyRdpPort[0]);
+                        // 通过 WS 发 p2p_notify(attempt_start) 给被动端，等服务端 ack
+                        emitProgress(expectedGeneration, TunnelState.EXCHANGING,
+                                "正在通知对端准备隧道" + attemptSuffix, "", "", "");
+                        traversal = new TraversalClient(ws, opened, targetDeviceId, attemptId,
+                                connectionPreferences, this::underlyingIpv6Available,
+                                () -> ensureStartGeneration(expectedGeneration));
+                        activeTraversal = traversal;
 
-                // gonc Exchange（密钥 + 虚拟 IP 交换，用上面生成的 punch_token）
-                emitProgress(expectedGeneration, TunnelState.EXCHANGING, "正在交换密钥和虚拟 IP", "", "", "");
-                // 构造 ExchangePayload JSON，必须包含桌面端 serde 反序列化要求的所有必需字段。
-                // 缺少这些字段会导致桌面端 ExchangePayload::parse 失败（attempt_failed）。
-                // 注意：pubkey 必须是 base64 编码（对齐桌面端），Android 的 WG 密钥是 hex，
-                // 需要转换。hex(64字符) -> 32字节 -> base64(44字符)。
-                //
-                // my_ip：主动端必须预计算并发送「期望的被动端虚拟 IP」作为 requested_ip，
-                // 对齐桌面端 choose_passive_ip_for_peer → passive_ip_for_device。
-                // 被动端 passive_ip_for_request 收到有效 requested_ip 会直接采用（不再哈希）。
-                // 若发 0，被动端会用自己的 device_id 哈希分配，导致与 Wintun 实际绑定 IP 不一致。
-                long ipStart = ipToU32(WGVPN_CIDR_PREFIX + IP_RANGE_START_OFFSET);
-                long ipEnd = ipToU32(WGVPN_CIDR_PREFIX + IP_RANGE_END_OFFSET);
-                long expectedPassiveIp = computePassiveIpForDevice(targetDeviceId, ipStart, ipEnd);
-                JSONObject sendPayload = new JSONObject();
-                sendPayload.put("pubkey", hexToBase64(publicKeyHex));
-                sendPayload.put("device_id", session.deviceId);
-                sendPayload.put("ip_range_start", ipStart);
-                sendPayload.put("ip_range_end", ipEnd);
-                sendPayload.put("assigned_ip", 0);
-                sendPayload.put("my_ip", expectedPassiveIp);
-                sendPayload.put("exposed_lan_cidrs", new JSONArray());
-
-                ExchangeResult exResult = traversal.exchange(punchToken, sendPayload.toString(), EXCHANGE_TIMEOUT_SEC);
-                DiagLog.i(TAG, "exchange timeout=" + EXCHANGE_TIMEOUT_SEC
-                        + " -> ok=" + exResult.getOK() + " error=" + exResult.getError()
-                        );
-                ensureStartGeneration(expectedGeneration);
-                if (!exResult.getOK()) {
-                    throw new AppException(exResult.getErrorCode(), exResult.getError());
-                }
-
-                JSONObject recvPayload = new JSONObject(exResult.getRecvData());
-                long assignedIpU32 = recvPayload.optLong("assigned_ip", 0);
-                long myIpU32 = recvPayload.optLong("my_ip", 0);
-                // 被动端回传的 pubkey 是 base64（对齐桌面端），Android 的 WG 需要 hex 格式
-                peerPubkeyHex = base64ToHex(recvPayload.optString("pubkey", ""));
-                String assignedIp = u32ToIp(assignedIpU32);
-                String peerIp = u32ToIp(myIpU32);
-                if (assignedIp.equals("0.0.0.0") || peerIp.equals("0.0.0.0") || peerPubkeyHex.isEmpty()) {
-                    throw new AppException(ErrorCodes.TraversalKeyExchangeInvalidPayload, "密钥交换返回的数据不完整");
-                }
-                myVirtualIp = assignedIp;
-                peerVirtualIp = peerIp;
-                exposedLan = "";
-                JSONArray lanArr = recvPayload.optJSONArray("exposed_lan_cidrs");
-                if (lanArr != null && lanArr.length() > 0) {
-                    StringBuilder sb = new StringBuilder();
-                    for (int i = 0; i < lanArr.length(); i++) {
-                        if (i > 0) sb.append(",");
-                        sb.append(lanArr.optString(i));
-                    }
-                    exposedLan = sb.toString();
-                }
-                // C2：严格解析对端下发的 health_port（评审 round 2 建议 4：仅接受
-                // 整数类型，拒绝字符串/小数/布尔/对象等隐式强转；缺失或 0 为正常
-                // 兼容回退，非法值回退旧端口并记 warning——规则见 HealthPortNegotiation）。
-                Object rawHealthPort = recvPayload.opt("health_port");
-                HealthPortNegotiation.Resolution healthPortResolution = HealthPortNegotiation.resolve(rawHealthPort);
-                peerHealthPort = healthPortResolution.port;
-                if (healthPortResolution.invalidAdvertised) {
-                    // 评审 round 3 项 6：日志仅记录类型名与标量值（describeRaw），
-                    // 绝不展开大型 JSONObject/JSONArray 容器。
-                    Log.w(TAG, "health_port 对端下发非法值，回退旧端口: "
-                            + HealthPortNegotiation.describeRaw(rawHealthPort) + " using=" + peerHealthPort);
-                } else {
-                    Log.i(TAG, "health_port negotiation: "
-                            + HealthPortNegotiation.describeRaw(rawHealthPort) + " using=" + peerHealthPort);
-                }
-                Log.i(TAG, "exchange recv: myVirtualIp=" + assignedIp + " peerVirtualIp=" + peerIp
-                        + " exposedLan=" + exposedLan);
-                DiagLog.i(TAG, "exchange recv myIp=" + assignedIp + " peerIp=" + peerIp + " exposedLan=" + exposedLan);
-
-                // gonc StartUdpTunnel
-                emitProgress(expectedGeneration, TunnelState.PUNCHING, "正在进行 P2P 打洞", "", "", "");
-                JSONObject tunnelReq = new JSONObject();
-                tunnelReq.put("token", punchToken);
-                tunnelReq.put("role_hint", "active");
-                tunnelReq.put("traversal_mode", "auto");
-                tunnelReq.put("network", "udp4");
-                tunnelReq.put("timeout_secs", UDP_TUNNEL_TIMEOUT_SEC);
-                tunnelReq.put("local_listen_ip", "127.0.0.1");
-                tunnelReq.put("local_listen_port", 0);
-                tunnelReq.put("remote_target_ip", "127.0.0.1");
-                tunnelReq.put("remote_target_port", WG_LISTEN_PORT);
-                tunnelReq.put("allow_relay", false);
-
-                TunnelResult tunnelResult = traversal.start(tunnelReq);
-                DiagLog.i(TAG, "tunnel ok=" + tunnelResult.getOK()
-                        + " traversal=" + tunnelResult.getSelectedTraversal()
-                        + " transport=" + tunnelResult.getTransportMode()
-                        + " peerEndpoint=" + tunnelResult.getPeerEndpoint()
-                        + " nat=" + tunnelResult.getLocalNATType() + "/" + tunnelResult.getRemoteNATType()
-                        + " error=" + tunnelResult.getError());
-                if (!tunnelResult.getOK()) {
-                    throw new AppException(tunnelResult.getErrorCode(), tunnelResult.getError());
-                }
-                goncHandleId = tunnelResult.getHandleID();
-                selectedNetwork = tunnelResult.getNetwork();
-                ensureStartGeneration(expectedGeneration);
-                int localForwardPort = (int) tunnelResult.getLocalForwardPort();
-                if (localForwardPort <= 0) {
-                    throw new AppException(ErrorCodes.NativeDecodeInvalidPayload, "gonc 未返回有效本地转发端口");
-                }
-                Log.i(TAG, "gonc traversal selected=" + tunnelResult.getSelectedTraversal()
-                        + " transport=" + tunnelResult.getTransportMode()
-                        + " peerEndpoint=" + tunnelResult.getPeerEndpoint());
-                DiagLog.i(TAG, "traversal selected=" + tunnelResult.getSelectedTraversal());
-
-                // VpnService establish TUN fd
-                emitProgress(expectedGeneration, TunnelState.CONNECTING, "正在建立虚拟网卡", myVirtualIp, peerVirtualIp, exposedLan);
-                Builder builder = new Builder();
-                builder.setSession("p2pRemote");
-                builder.setMtu(WGVPN_MTU);
-                Network underlyingNetwork = currentUnderlyingNetwork();
-                if (underlyingNetwork != null) {
-                    builder.setUnderlyingNetworks(new Network[]{underlyingNetwork});
-                }
-                // 注意：此处用 /32 声明本机虚拟 IP，与桌面 wg0.conf 的 /24 不同。
-                // VpnService 的路由完全由 addRoute 决定，/32 更精确，不会把整个
-                // 100.99.71.0/24 都拉进 TUN（避免影响本机其他同网段连接）。
-                builder.addAddress(myVirtualIp, 32);
-                // 路由对端虚拟 IP
-                builder.addRoute(peerVirtualIp, 32);
-                // 路由对端暴露的 LAN 网段
-                int routeAddedCount = 0;
-                if (!exposedLan.isEmpty()) {
-                    for (String cidr : exposedLan.split(",")) {
-                        String[] parts = cidr.trim().split("/");
-                        if (parts.length == 2) {
-                            String routeIp = parts[0].trim();
-                            int routePrefix;
-                            try {
-                                routePrefix = Integer.parseInt(parts[1].trim());
-                            } catch (NumberFormatException nfe) {
-                                Log.w(TAG, "addRoute 跳过: 非法掩码 cidr=" + cidr);
-                                continue;
+                        // 注册被动端回应监听（attempt_ready、审批事件、attempt_failed）。
+                        // approval_required 只表示“需要审批”，最终等待必须由
+                        // approval_granted/denied/timeout 释放。
+                        final java.util.concurrent.CountDownLatch readyLatch = new java.util.concurrent.CountDownLatch(1);
+                        final java.util.concurrent.CountDownLatch approvalDecisionLatch = new java.util.concurrent.CountDownLatch(1);
+                        final String[] readyResult = {"timeout", ""};
+                        final AtomicReference<AppException> readyFailure = new AtomicReference<>();
+                        final int[] readyRdpPort = {0};
+                        final AtomicBoolean approvalRequired = new AtomicBoolean(false);
+                        final AtomicReference<String> approvalResult = new AtomicReference<>("pending");
+                        ws.setPeerNotifyListener((type, aid, rdpPort, approvalRequiredFromReady, expiresAt, error) -> {
+                            if (!attemptId.equals(aid)) {
+                                return;  // 忽略非本次 attempt 的回应
                             }
-                            builder.addRoute(routeIp, routePrefix);
-                            routeAddedCount++;
-                            Log.i(TAG, "addRoute OK: " + routeIp + "/" + routePrefix);
-                        } else {
-                            Log.w(TAG, "addRoute 跳过: 缺少掩码 cidr=" + cidr);
+                            if ("attempt_ready".equals(type)) {
+                                readyResult[0] = type;
+                                readyRdpPort[0] = rdpPort;
+                                // attempt_ready 是审批要求的权威来源；OR 保留极端情况下
+                                // 先收到 approval_required 再收到 ready 的 fail-safe 状态。
+                                approvalRequired.compareAndSet(false, approvalRequiredFromReady);
+                                readyLatch.countDown();
+                            } else if ("approval_required".equals(type)) {
+                                approvalRequired.set(true);
+                                Log.i(TAG, "approval_required received: expiresAt=" + expiresAt);
+                                // 这里只记录要求，不释放最终审批等待。
+                            } else if ("approval_granted".equals(type)
+                                    || "approval_denied".equals(type)
+                                    || "approval_timeout".equals(type)) {
+                                approvalResult.set(type);
+                                approvalDecisionLatch.countDown();
+                            } else {
+                                readyResult[0] = type;
+                                readyFailure.set(error);
+                                readyResult[1] = error != null ? error.getMessage() : "unknown";
+                                readyLatch.countDown();
+                            }
+                        });
+
+                        // 构造 attempt_start 消息体（嵌套 JSON 字符串，对齐桌面 P2PAttemptMessage::AttemptStart）
+                        // 必须带上来源用户和设备展示信息；被动桌面端按 source_device_name
+                        // 显示连接方设备名，缺失时只能退化为「设备 #<id>」。
+                        // 对齐桌面 active_jobs.rs 的 P2PAttemptMessage::AttemptStart 构造。
+                        JSONObject attemptData = new JSONObject();
+                        attemptData.put("type", "attempt_start");
+                        attemptData.put("protocol_version", 1);
+                        attemptData.put("error_contract_version", ErrorCodes.CONTRACT_VERSION);
+                        attemptData.put("client_job_id", clientJobId);
+                        attemptData.put("attempt_id", attemptId);
+                        attemptData.put("attempt", reportedAttempt);
+                        attemptData.put("max_attempts", reportedMaxAttempts);
+                        attemptData.put("punch_token", punchToken);
+                        attemptData.put("source_user_id", opened.sourceUserId);
+                        attemptData.put("source_username", opened.sourceUsername);
+                        attemptData.put("source_email", opened.sourceEmail);
+                        attemptData.put("source_device_name", DeviceIdentity.deviceName());
+                        attemptData.put("source_device_alias", "");
+                        attemptData.put("traversal_negotiation", traversal.negotiation());
+                        attemptData.put("signal_transport", traversal.transportOffer());
+
+                        String notifyMessageId = ApiClient.buildMessageId();
+                        String notifyError = ws.sendNotifyWaitAckError(
+                                opened.connectionId, targetDeviceId, notifyMessageId,
+                                opened.accessGrant, attemptData.toString());
+                        ensureStartGeneration(expectedGeneration);
+                        if (notifyError != null) {
+                            ws.setPeerNotifyListener(null);
+                            String notifyMsg = ErrorCodes.SignalSendDisconnected.equals(notifyError)
+                                    ? "WebSocket 未连接，无法发送打洞信令"
+                                    : ErrorCodes.SignalSendTimeout.equals(notifyError)
+                                    ? "发送打洞信令确认超时"
+                                    : "打洞信令发送失败或被服务端拒绝";
+                            throw new AppException(notifyError, notifyMsg);
                         }
-                    }
-                }
-                Log.i(TAG, "addRoute 汇总: 对端虚拟IP/32 + LAN网段共 " + routeAddedCount + " 条 LAN 路由");
-                // 已知限制：未配置 addDnsServer()。RDP/VNC 按虚拟 IP 直连不受影响；
-                // 若后续要解析对端 LAN 内域名，需要额外注入 DNS。
-                ParcelFileDescriptor establishedTun = builder.establish();
-                if (establishedTun == null) {
-                    throw new AppException(ErrorCodes.WireguardConfigureBackendUnavailable, "VpnService 建立虚拟网卡失败");
-                }
+                        attemptStarted = true;
+                        Log.i(TAG, "p2p_notify acked, waiting attempt_ready");
 
-                // userspace WG Start + AddPeer
-                // TUN fd 所有权契约（评审 C3 + round 2 阻塞 1/建议 7，对齐
-                // libwgmobile WgStartWithBorrowedTunFd）：Go 侧复制原 fd 并独占
-                // 副本的全部路径关闭责任；Java 侧把原 fd 生命周期收敛到局部
-                // PFD——TunFdHandoff 保证 wgStart 调用结束后（成功、失败或抛
-                // 异常）恰一次关闭，不再以 wgRunning 状态反推 fd 归属。
-                // lambda 捕获要求有效 final：privateKeyHex 上方存在条件重赋值
-                // （会话密钥为空时生成密钥对），此处取 final 快照——建链到这里
-                // 私钥值已确定，其后不再变化。
-                final String wgPrivateKeyHex = privateKeyHex;
-                // 评审 round 3 项 4：fd 取值（getFd）也在受保护边界内——从取得 PFD
-                // 到尝试关闭原 fd 的作用域完全闭合，取值抛异常同样走恰一次关闭出口。
-                WgResult wgStart = TunFdHandoff.start(
-                        establishedTun::getFd,
-                        fd -> Libwgmobile.wgStartWithBorrowedTunFd(fd, wgPrivateKeyHex, WG_LISTEN_PORT, WGVPN_MTU),
-                        () -> closeOriginalTunFdQuietly(establishedTun));
-                if (!wgStart.getOK()) {
-                    throw new AppException(ErrorCodes.WireguardConfigureFailed, "WireGuard 启动失败：" + wgStart.getError());
-                }
-                wgRunning = true;
-                ensureStartGeneration(expectedGeneration);
+                        // 等待被动端 attempt_ready（≤30 秒）
+                        emitProgress(expectedGeneration, TunnelState.EXCHANGING,
+                                "正在等待对端就绪" + attemptSuffix, "", "", "");
+                        if (!readyLatch.await(PEER_READY_TIMEOUT_SEC, TimeUnit.SECONDS)) {
+                            ws.setPeerNotifyListener(null);
+                            // 超时后通知被动端取消本次 attempt，避免被动端空等（对齐桌面 AttemptCancel）。
+                            sendAttemptCancel(ws, opened, targetDeviceId, attemptId, "peer_prepare_timeout");
+                            attemptStarted = false;
+                            throw new AppException(ErrorCodes.ConnectionPeerPrepareTimeout,
+                                    "等待对端准备超时（" + PEER_READY_TIMEOUT_SEC + " 秒）");
+                        }
+                        ensureStartGeneration(expectedGeneration);
+                        if (!"attempt_ready".equals(readyResult[0])) {
+                            peerReportedFailure = true;
+                            if (readyFailure.get() != null) throw readyFailure.get();
+                            throw new AppException(ErrorCodes.ConnectionPeerPrepareRejected,
+                                    "对端准备失败：" + readyResult[1]);
+                        }
+                        traversal.negotiated(); // Explicit malformed versions must fail before key exchange.
+                        traversal.configureSignal(session.deviceId, punchToken);
+                        Log.i(TAG, "attempt_ready received: rdp_port=" + readyRdpPort[0] + ", starting gonc exchange");
+                        DiagLog.i(TAG, "attempt_ready rdp_port=" + readyRdpPort[0]);
 
-                String endpoint = "127.0.0.1:" + localForwardPort;
-                String allowedIps = peerVirtualIp + "/32";
-                if (!exposedLan.isEmpty()) {
-                    allowedIps = allowedIps + "," + exposedLan;
-                }
-                Log.i(TAG, "wgAddPeer: endpoint=" + endpoint + " allowedIps=" + allowedIps
-                        + " peerPubkey=" + peerPubkeyHex.substring(0, Math.min(16, peerPubkeyHex.length())) + "...");
-                DiagLog.i(TAG, "wgAddPeer endpoint=" + endpoint + " allowedIps=" + allowedIps);
-                WgResult wgPeer = Libwgmobile.wgAddPeer(peerPubkeyHex, endpoint, allowedIps, PERSISTENT_KEEPALIVE);
-                ensureStartGeneration(expectedGeneration);
-                if (!wgPeer.getOK()) {
-                    throw new AppException(ErrorCodes.WireguardConfigureFailed, "WireGuard 添加 peer 失败：" + wgPeer.getError());
-                }
+                        // gonc Exchange（密钥 + 虚拟 IP 交换，用上面生成的 punch_token）
+                        emitProgress(expectedGeneration, TunnelState.EXCHANGING,
+                                "正在交换密钥和虚拟 IP" + attemptSuffix, "", "", "");
+                        // 构造 ExchangePayload JSON，必须包含桌面端 serde 反序列化要求的所有必需字段。
+                        // 缺少这些字段会导致桌面端 ExchangePayload::parse 失败（attempt_failed）。
+                        // 注意：pubkey 必须是 base64 编码（对齐桌面端），Android 的 WG 密钥是 hex，
+                        // 需要转换。hex(64字符) -> 32字节 -> base64(44字符)。
+                        //
+                        // my_ip：主动端必须预计算并发送「期望的被动端虚拟 IP」作为 requested_ip，
+                        // 对齐桌面端 choose_passive_ip_for_peer → passive_ip_for_device。
+                        // 被动端 passive_ip_for_request 收到有效 requested_ip 会直接采用（不再哈希）。
+                        // 若发 0，被动端会用自己的 device_id 哈希分配，导致与 Wintun 实际绑定 IP 不一致。
+                        long ipStart = ipToU32(WGVPN_CIDR_PREFIX + IP_RANGE_START_OFFSET);
+                        long ipEnd = ipToU32(WGVPN_CIDR_PREFIX + IP_RANGE_END_OFFSET);
+                        long expectedPassiveIp = computePassiveIpForDevice(targetDeviceId, ipStart, ipEnd);
+                        JSONObject sendPayload = new JSONObject();
+                        sendPayload.put("pubkey", hexToBase64(publicKeyHex));
+                        sendPayload.put("device_id", session.deviceId);
+                        sendPayload.put("ip_range_start", ipStart);
+                        sendPayload.put("ip_range_end", ipEnd);
+                        sendPayload.put("assigned_ip", 0);
+                        sendPayload.put("my_ip", expectedPassiveIp);
+                        sendPayload.put("exposed_lan_cidrs", new JSONArray());
 
-                // 等 WG 握手（最多 15 秒）
-                emitProgress(expectedGeneration, TunnelState.CONNECTING, "等待安全通道握手", myVirtualIp, peerVirtualIp, exposedLan);
-                long deadline = System.currentTimeMillis() + WG_HANDSHAKE_TIMEOUT_SEC * 1000L;
-                boolean handshakeOk = false;
-                while (System.currentTimeMillis() < deadline) {
-                    long hs = Libwgmobile.wgPeerLastHandshake(peerPubkeyHex);
-                    if (hs > 0) {
-                        handshakeOk = true;
+                        ExchangeResult exResult = traversal.exchange(punchToken, sendPayload.toString(), EXCHANGE_TIMEOUT_SEC);
+                        DiagLog.i(TAG, "exchange timeout=" + EXCHANGE_TIMEOUT_SEC
+                                + " -> ok=" + exResult.getOK() + " error=" + exResult.getError());
+                        ensureStartGeneration(expectedGeneration);
+                        if (!exResult.getOK()) {
+                            throw new AppException(exResult.getErrorCode(), exResult.getError());
+                        }
+
+                        JSONObject recvPayload = new JSONObject(exResult.getRecvData());
+                        long assignedIpU32 = recvPayload.optLong("assigned_ip", 0);
+                        long myIpU32 = recvPayload.optLong("my_ip", 0);
+                        // 被动端回传的 pubkey 是 base64（对齐桌面端），Android 的 WG 需要 hex 格式
+                        peerPubkeyHex = base64ToHex(recvPayload.optString("pubkey", ""));
+                        String assignedIp = u32ToIp(assignedIpU32);
+                        String peerIp = u32ToIp(myIpU32);
+                        if (assignedIp.equals("0.0.0.0") || peerIp.equals("0.0.0.0") || peerPubkeyHex.isEmpty()) {
+                            throw new AppException(ErrorCodes.TraversalKeyExchangeInvalidPayload, "密钥交换返回的数据不完整");
+                        }
+                        myVirtualIp = assignedIp;
+                        peerVirtualIp = peerIp;
+                        exposedLan = "";
+                        JSONArray lanArr = recvPayload.optJSONArray("exposed_lan_cidrs");
+                        if (lanArr != null && lanArr.length() > 0) {
+                            StringBuilder sb = new StringBuilder();
+                            for (int i = 0; i < lanArr.length(); i++) {
+                                if (i > 0) sb.append(",");
+                                sb.append(lanArr.optString(i));
+                            }
+                            exposedLan = sb.toString();
+                        }
+                        // C2：严格解析对端下发的 health_port（评审 round 2 建议 4：仅接受
+                        // 整数类型，拒绝字符串/小数/布尔/对象等隐式强转；缺失或 0 为正常
+                        // 兼容回退，非法值回退旧端口并记 warning——规则见 HealthPortNegotiation）。
+                        Object rawHealthPort = recvPayload.opt("health_port");
+                        HealthPortNegotiation.Resolution healthPortResolution = HealthPortNegotiation.resolve(rawHealthPort);
+                        peerHealthPort = healthPortResolution.port;
+                        if (healthPortResolution.invalidAdvertised) {
+                            // 评审 round 3 项 6：日志仅记录类型名与标量值（describeRaw），
+                            // 绝不展开大型 JSONObject/JSONArray 容器。
+                            Log.w(TAG, "health_port 对端下发非法值，回退旧端口: "
+                                    + HealthPortNegotiation.describeRaw(rawHealthPort) + " using=" + peerHealthPort);
+                        } else {
+                            Log.i(TAG, "health_port negotiation: "
+                                    + HealthPortNegotiation.describeRaw(rawHealthPort) + " using=" + peerHealthPort);
+                        }
+                        Log.i(TAG, "exchange recv: myVirtualIp=" + assignedIp + " peerVirtualIp=" + peerIp
+                                + " exposedLan=" + exposedLan);
+                        DiagLog.i(TAG, "exchange recv myIp=" + assignedIp + " peerIp=" + peerIp + " exposedLan=" + exposedLan);
+
+                        // gonc StartUdpTunnel
+                        emitProgress(expectedGeneration, TunnelState.PUNCHING,
+                                "正在进行 P2P 打洞" + attemptSuffix, "", "", "");
+                        JSONObject tunnelReq = new JSONObject();
+                        tunnelReq.put("token", punchToken);
+                        tunnelReq.put("role_hint", "active");
+                        tunnelReq.put("traversal_mode", "auto");
+                        tunnelReq.put("network", "udp4");
+                        tunnelReq.put("timeout_secs", UDP_TUNNEL_TIMEOUT_SEC);
+                        tunnelReq.put("local_listen_ip", "127.0.0.1");
+                        tunnelReq.put("local_listen_port", 0);
+                        tunnelReq.put("remote_target_ip", "127.0.0.1");
+                        tunnelReq.put("remote_target_port", WG_LISTEN_PORT);
+                        tunnelReq.put("allow_relay", false);
+
+                        TunnelResult tunnelResult = traversal.start(tunnelReq);
+                        DiagLog.i(TAG, "tunnel ok=" + tunnelResult.getOK()
+                                + " traversal=" + tunnelResult.getSelectedTraversal()
+                                + " transport=" + tunnelResult.getTransportMode()
+                                + " peerEndpoint=" + tunnelResult.getPeerEndpoint()
+                                + " nat=" + tunnelResult.getLocalNATType() + "/" + tunnelResult.getRemoteNATType()
+                                + " error=" + tunnelResult.getError());
+                        if (!tunnelResult.getOK()) {
+                            throw new AppException(tunnelResult.getErrorCode(), tunnelResult.getError());
+                        }
+                        goncHandleId = tunnelResult.getHandleID();
+                        selectedNetwork = tunnelResult.getNetwork();
+                        ensureStartGeneration(expectedGeneration);
+                        int localForwardPort = (int) tunnelResult.getLocalForwardPort();
+                        if (localForwardPort <= 0) {
+                            throw new AppException(ErrorCodes.NativeDecodeInvalidPayload, "gonc 未返回有效本地转发端口");
+                        }
+                        Log.i(TAG, "gonc traversal selected=" + tunnelResult.getSelectedTraversal()
+                                + " transport=" + tunnelResult.getTransportMode()
+                                + " peerEndpoint=" + tunnelResult.getPeerEndpoint());
+                        DiagLog.i(TAG, "traversal selected=" + tunnelResult.getSelectedTraversal());
+
+                        // VpnService establish TUN fd
+                        emitProgress(expectedGeneration, TunnelState.CONNECTING,
+                                "正在建立虚拟网卡" + attemptSuffix, myVirtualIp, peerVirtualIp, exposedLan);
+                        Builder builder = new Builder();
+                        builder.setSession("p2pRemote");
+                        builder.setMtu(WGVPN_MTU);
+                        Network underlyingNetwork = currentUnderlyingNetwork();
+                        if (underlyingNetwork != null) {
+                            builder.setUnderlyingNetworks(new Network[]{underlyingNetwork});
+                        }
+                        // 注意：此处用 /32 声明本机虚拟 IP，与桌面 wg0.conf 的 /24 不同。
+                        // VpnService 的路由完全由 addRoute 决定，/32 更精确，不会把整个
+                        // 100.99.71.0/24 都拉进 TUN（避免影响本机其他同网段连接）。
+                        builder.addAddress(myVirtualIp, 32);
+                        // 路由对端虚拟 IP
+                        builder.addRoute(peerVirtualIp, 32);
+                        // 路由对端暴露的 LAN 网段
+                        int routeAddedCount = 0;
+                        if (!exposedLan.isEmpty()) {
+                            for (String cidr : exposedLan.split(",")) {
+                                String[] parts = cidr.trim().split("/");
+                                if (parts.length == 2) {
+                                    String routeIp = parts[0].trim();
+                                    int routePrefix;
+                                    try {
+                                        routePrefix = Integer.parseInt(parts[1].trim());
+                                    } catch (NumberFormatException nfe) {
+                                        Log.w(TAG, "addRoute 跳过: 非法掩码 cidr=" + cidr);
+                                        continue;
+                                    }
+                                    builder.addRoute(routeIp, routePrefix);
+                                    routeAddedCount++;
+                                    Log.i(TAG, "addRoute OK: " + routeIp + "/" + routePrefix);
+                                } else {
+                                    Log.w(TAG, "addRoute 跳过: 缺少掩码 cidr=" + cidr);
+                                }
+                            }
+                        }
+                        Log.i(TAG, "addRoute 汇总: 对端虚拟IP/32 + LAN网段共 " + routeAddedCount + " 条 LAN 路由");
+                        // 已知限制：未配置 addDnsServer()。RDP/VNC 按虚拟 IP 直连不受影响；
+                        // 若后续要解析对端 LAN 内域名，需要额外注入 DNS。
+                        ParcelFileDescriptor establishedTun = builder.establish();
+                        if (establishedTun == null) {
+                            throw new AppException(ErrorCodes.WireguardConfigureBackendUnavailable, "VpnService 建立虚拟网卡失败");
+                        }
+
+                        // userspace WG Start + AddPeer
+                        // TUN fd 所有权契约（评审 C3 + round 2 阻塞 1/建议 7，对齐
+                        // libwgmobile WgStartWithBorrowedTunFd）：Go 侧复制原 fd 并独占
+                        // 副本的全部路径关闭责任；Java 侧把原 fd 生命周期收敛到局部
+                        // PFD——TunFdHandoff 保证 wgStart 调用结束后（成功、失败或抛
+                        // 异常）恰一次关闭，不再以 wgRunning 状态反推 fd 归属。
+                        final String wgPrivateKeyHex = privateKeyHex;
+                        WgResult wgStart = TunFdHandoff.start(
+                                establishedTun::getFd,
+                                fd -> Libwgmobile.wgStartWithBorrowedTunFd(fd, wgPrivateKeyHex, WG_LISTEN_PORT, WGVPN_MTU),
+                                () -> closeOriginalTunFdQuietly(establishedTun));
+                        if (!wgStart.getOK()) {
+                            throw new AppException(ErrorCodes.WireguardConfigureFailed, "WireGuard 启动失败：" + wgStart.getError());
+                        }
+                        wgRunning = true;
+                        ensureStartGeneration(expectedGeneration);
+
+                        String endpoint = "127.0.0.1:" + localForwardPort;
+                        String allowedIps = peerVirtualIp + "/32";
+                        if (!exposedLan.isEmpty()) {
+                            allowedIps = allowedIps + "," + exposedLan;
+                        }
+                        Log.i(TAG, "wgAddPeer: endpoint=" + endpoint + " allowedIps=" + allowedIps
+                                + " peerPubkey=" + peerPubkeyHex.substring(0, Math.min(16, peerPubkeyHex.length())) + "...");
+                        DiagLog.i(TAG, "wgAddPeer endpoint=" + endpoint + " allowedIps=" + allowedIps);
+                        WgResult wgPeer = Libwgmobile.wgAddPeer(peerPubkeyHex, endpoint, allowedIps, PERSISTENT_KEEPALIVE);
+                        ensureStartGeneration(expectedGeneration);
+                        if (!wgPeer.getOK()) {
+                            throw new AppException(ErrorCodes.WireguardConfigureFailed, "WireGuard 添加 peer 失败：" + wgPeer.getError());
+                        }
+
+                        // 等 WG 握手（最多 30 秒，对齐桌面端 WIREGUARD_HANDSHAKE_TIMEOUT）
+                        emitProgress(expectedGeneration, TunnelState.CONNECTING,
+                                "等待安全通道握手" + attemptSuffix, myVirtualIp, peerVirtualIp, exposedLan);
+                        long deadline = SystemClock.elapsedRealtime() + WG_HANDSHAKE_TIMEOUT_SEC * 1000L;
+                        boolean handshakeOk = false;
+                        while (SystemClock.elapsedRealtime() < deadline) {
+                            ensureStartGeneration(expectedGeneration);
+                            long hs = Libwgmobile.wgPeerLastHandshake(peerPubkeyHex);
+                            if (hs > 0) {
+                                handshakeOk = true;
+                                break;
+                            }
+                            Thread.sleep(500);
+                        }
+                        if (!handshakeOk) {
+                            throw new AppException(ErrorCodes.WireguardHandshakeTimeout,
+                                    "WireGuard 握手超时（" + WG_HANDSHAKE_TIMEOUT_SEC + " 秒）");
+                        }
+                        ensureStartGeneration(expectedGeneration);
+
+                        // 被动端跨账号时，WG 已完成握手但 AllowedIPs 仍为空；等待明确允许后才
+                        // 把主动端状态报告为 CONNECTED。审批等待不触碰数据包热路径。
+                        if (approvalRequired.get()) {
+                            emitProgress(expectedGeneration, TunnelState.WAITING_APPROVAL,
+                                    "连接请求已发送，请等待对方同意", myVirtualIp, peerVirtualIp, exposedLan);
+                            if (!approvalDecisionLatch.await(65, TimeUnit.SECONDS)) {
+                                throw new AppException(ErrorCodes.ConnectionApprovalTimeout, "被动端审批超时");
+                            }
+                            if (!"approval_granted".equals(approvalResult.get())) {
+                                throw new AppException(ErrorCodes.ConnectionApprovalDenied,
+                                        "被动端未允许业务数据：" + approvalResult.get());
+                            }
+                        }
+                        ws.setPeerNotifyListener(null);
+
+                        if (!traversal.localNatType().isEmpty()) lastLocalNat = traversal.localNatType();
+                        if (!traversal.remoteNatType().isEmpty()) lastRemoteNat = traversal.remoteNatType();
+                        if (!traversal.traversalPlan().isEmpty()) lastTraversalPlan = traversal.traversalPlan();
+                        if (!traversal.traversalSelection().isEmpty()) lastTraversalSelection = traversal.traversalSelection();
+                        if (!traversal.selectedNetwork().isEmpty()) lastSelectedNetwork = traversal.selectedNetwork();
+                        for (String net : traversal.attemptedNetworks()) {
+                            if (!allAttemptedNetworks.contains(net)) allAttemptedNetworks.add(net);
+                        }
+                        connectedTunnelResult = tunnelResult;
                         break;
-                    }
-                    Thread.sleep(500);
-                }
-                if (!handshakeOk) {
-                    throw new AppException(ErrorCodes.WireguardHandshakeTimeout, "WireGuard 握手超时（" + WG_HANDSHAKE_TIMEOUT_SEC + " 秒）");
-                }
-                ensureStartGeneration(expectedGeneration);
+                    } catch (Exception attemptError) {
+                        if (traversal != null) {
+                            if (!traversal.localNatType().isEmpty()) lastLocalNat = traversal.localNatType();
+                            if (!traversal.remoteNatType().isEmpty()) lastRemoteNat = traversal.remoteNatType();
+                            if (!traversal.traversalPlan().isEmpty()) lastTraversalPlan = traversal.traversalPlan();
+                            if (!traversal.traversalSelection().isEmpty()) lastTraversalSelection = traversal.traversalSelection();
+                            if (!traversal.selectedNetwork().isEmpty()) lastSelectedNetwork = traversal.selectedNetwork();
+                            for (String net : traversal.attemptedNetworks()) {
+                                if (!allAttemptedNetworks.contains(net)) allAttemptedNetworks.add(net);
+                            }
+                        }
+                        boolean supersededInAttempt = attemptError instanceof RecoverySupersededException
+                                || manualStopRequested
+                                || networkRecovery.generation() != expectedGeneration;
+                        if (supersededInAttempt) {
+                            throw attemptError;
+                        }
+                        String attemptErrorCode = AppException.from(attemptError).errorCode;
+                        boolean canRetry = !automaticRecovery
+                                && attempt < maxAttempts
+                                && TunnelAttemptRetryPolicy.shouldRetryAttempt(attemptErrorCode);
+                        if (!canRetry) {
+                            throw attemptError;
+                        }
+                        // 本轮失败但允许跨 attempt 重试：先通知对端取消旧 attempt 并彻底清理本轮资源。
+                        if (attemptStarted && !peerReportedFailure && activeAttemptId != null) {
+                            sendAttemptCancel(ws, opened, targetDeviceId, activeAttemptId, attemptErrorCode);
+                        }
+                        attemptStarted = false;
+                        activeAttemptId = null;
+                        ws.setPeerNotifyListener(null);
+                        if (traversal != null) {
+                            traversal.close();
+                            if (activeTraversal == traversal) activeTraversal = null;
+                            traversal = null;
+                        }
+                        cleanupNative();
+                        myVirtualIp = "";
+                        peerVirtualIp = "";
+                        exposedLan = "";
+                        selectedNetwork = "";
 
-                // 被动端跨账号时，WG 已完成握手但 AllowedIPs 仍为空；等待明确允许后才
-                // 把主动端状态报告为 CONNECTED。审批等待不触碰数据包热路径。
-                if (approvalRequired.get()) {
-                    emitProgress(expectedGeneration, TunnelState.WAITING_APPROVAL, "连接请求已发送，请等待对方同意", myVirtualIp, peerVirtualIp, exposedLan);
-                    if (!approvalDecisionLatch.await(65, TimeUnit.SECONDS)) {
-                        throw new AppException(ErrorCodes.ConnectionApprovalTimeout, "被动端审批超时");
-                    }
-                    if (!"approval_granted".equals(approvalResult.get())) {
-                        throw new AppException(ErrorCodes.ConnectionApprovalDenied, "被动端未允许业务数据：" + approvalResult.get());
+                        long retryDelayMs = TunnelAttemptRetryPolicy.backoffMs(attempt);
+                        Log.w(TAG, "tunnel attempt " + attempt + "/" + maxAttempts
+                                + " failed (" + attemptErrorCode + "), retrying in " + retryDelayMs
+                                + "ms: " + safeErrorMessage(attemptError));
+                        DiagLog.i(TAG, "attempt " + attempt + "/" + maxAttempts
+                                + " failed code=" + attemptErrorCode + " retryInMs=" + retryDelayMs
+                                + " msg=" + safeErrorMessage(attemptError));
+                        emitProgress(expectedGeneration, TunnelState.PREPARING,
+                                "第 " + attempt + "/" + maxAttempts + " 次连接失败，"
+                                        + (retryDelayMs / 1000L) + " 秒后重试…", "", "", "");
+                        sleepInterruptiblyForAttempt(retryDelayMs, expectedGeneration);
                     }
                 }
-                ws.setPeerNotifyListener(null);
+
+                if (connectedTunnelResult == null) {
+                    throw new AppException(ErrorCodes.TraversalExecutionExhausted, "多次尝试后仍未能建立隧道");
+                }
 
                 // 上报成功
                 try {
@@ -1287,11 +1405,11 @@ public final class WgvpnService extends VpnService {
                             opened,
                             targetItem,
                             true,
-                            tunnelResult.getLocalNATType(),
-                            tunnelResult.getRemoteNATType(),
-                            traversal.traversalPlan(),
-                            traversal.traversalSelection(),
-                            tunnelResult.getNetwork(),
+                            connectedTunnelResult.getLocalNATType(),
+                            connectedTunnelResult.getRemoteNATType(),
+                            lastTraversalPlan,
+                            lastTraversalSelection,
+                            connectedTunnelResult.getNetwork(),
                             (android.os.SystemClock.elapsedRealtime() - startedAtMs) / 1000,
                             "",
                             ""
@@ -1369,25 +1487,40 @@ public final class WgvpnService extends VpnService {
                     cleanupNative();
                     scheduleSupersededAttemptCleanup(
                             opened, targetItem, attemptWs, activeAttemptId, attemptStarted,
-                            traversal != null ? traversal.localNatType() : "",
-                            traversal != null ? traversal.remoteNatType() : "",
-                            traversal != null ? traversal.traversalPlan() : "",
-                            traversal != null ? traversal.traversalSelection() : "",
-                            traversal != null ? traversal.selectedNetwork() : "",
+                            !lastLocalNat.isEmpty() ? lastLocalNat : (traversal != null ? traversal.localNatType() : ""),
+                            !lastRemoteNat.isEmpty() ? lastRemoteNat : (traversal != null ? traversal.remoteNatType() : ""),
+                            !lastTraversalPlan.isEmpty() ? lastTraversalPlan : (traversal != null ? traversal.traversalPlan() : ""),
+                            !lastTraversalSelection.isEmpty() ? lastTraversalSelection : (traversal != null ? traversal.traversalSelection() : ""),
+                            !lastSelectedNetwork.isEmpty() ? lastSelectedNetwork : (traversal != null ? traversal.selectedNetwork() : ""),
                             (android.os.SystemClock.elapsedRealtime() - startedAtMs) / 1000,
                             manualStopRequested ? ErrorCodes.ConnectionExecutionUserCancelled : ErrorCodes.ConnectionExecutionNetworkChanged);
                     Log.i(TAG, "discarded superseded tunnel start: generation=" + expectedGeneration);
                     return;
                 }
+                // 最终失败时若被动端可能仍在等待本次 attempt，尽力发一次 attempt_cancel 释放对端槽位。
+                if (opened != null && attemptWs != null && attemptStarted && !peerReportedFailure
+                        && activeAttemptId != null && !activeAttemptId.isEmpty()) {
+                    sendAttemptCancel(attemptWs, opened, targetDeviceId, activeAttemptId, errorCode);
+                }
+                String reportLocalNat = !lastLocalNat.isEmpty() ? lastLocalNat
+                        : (traversal != null ? traversal.localNatType() : "");
+                String reportRemoteNat = !lastRemoteNat.isEmpty() ? lastRemoteNat
+                        : (traversal != null ? traversal.remoteNatType() : "");
+                String reportPlan = !lastTraversalPlan.isEmpty() ? lastTraversalPlan
+                        : (traversal != null ? traversal.traversalPlan() : "");
+                String reportSelection = !lastTraversalSelection.isEmpty() ? lastTraversalSelection
+                        : (traversal != null ? traversal.traversalSelection() : "");
+                String reportNetwork = !lastSelectedNetwork.isEmpty() ? lastSelectedNetwork
+                        : (traversal != null ? traversal.selectedNetwork() : "");
                 // 失败上报（p2p/open 已成功拿到 connection_id 才有意义上报 end）
                 if (opened != null) {
                     try {
                         apiClient.reportP2PEnd(opened, targetItem, false,
-                                traversal != null ? traversal.localNatType() : "",
-                                traversal != null ? traversal.remoteNatType() : "",
-                                traversal != null ? traversal.traversalPlan() : "",
-                                traversal != null ? traversal.traversalSelection() : "",
-                                traversal != null ? traversal.selectedNetwork() : "",
+                                reportLocalNat,
+                                reportRemoteNat,
+                                reportPlan,
+                                reportSelection,
+                                reportNetwork,
                                 (android.os.SystemClock.elapsedRealtime() - startedAtMs) / 1000,
                                 errorCode, msg);
                     } catch (Exception reportError) {
@@ -1399,11 +1532,10 @@ public final class WgvpnService extends VpnService {
                     handleAutomaticRecoveryFailure(owner, e);
                     return;
                 }
-                tcpRetryRecommended = TraversalPolicy.tcpRetryRecommended(connectionPreferences.tcp, errorCode, traversal == null ? java.util.Collections.emptyList() : traversal.attemptedNetworks());
+                tcpRetryRecommended = TraversalPolicy.tcpRetryRecommended(
+                        connectionPreferences.tcp, errorCode, allAttemptedNetworks);
                 symmetricNatHelpRecommended = TraversalPolicy.symmetricNatHelpRecommended(
-                        errorCode,
-                        traversal != null ? traversal.localNatType() : "",
-                        traversal != null ? traversal.remoteNatType() : "");
+                        errorCode, reportLocalNat, reportRemoteNat);
                 if (tcpRetryRecommended) msg += "\n已开启 TCP 优先，建议关闭后重试。";
                 // 评审 round 7 阻塞 3 / round 9 阻塞 3a：FAILED 提交自带 NOTIFY_AND_DETACH
                 // 动作——主线程有序 drain 更新通知内容并退下前台（通知保留，用户看到真实
@@ -1486,61 +1618,108 @@ public final class WgvpnService extends VpnService {
         }
     }
 
+    /** 等待 WS 信令通道就绪（最多 15s），未连接时立即唤醒退避重连，支持取消/网络切换打断。 */
+    private void waitForWsSignalReady(WsConnection ws, Session session,
+                                      long expectedGeneration, String suffix) throws Exception {
+        ensureStartGeneration(expectedGeneration);
+        if (ws.isConnected()) {
+            return;
+        }
+        emitProgress(expectedGeneration, TunnelState.PREPARING,
+                "正在等待信令通道就绪" + suffix, "", "", "");
+        DiagLog.i(TAG, "waiting for WebSocket signal ready (timeout=" + WS_SIGNAL_READY_TIMEOUT_MS + "ms)");
+        boolean ready = ws.waitForSignalReady(session, WS_SIGNAL_READY_TIMEOUT_MS,
+                () -> manualStopRequested || networkRecovery.generation() != expectedGeneration);
+        ensureStartGeneration(expectedGeneration);
+        if (!ready) {
+            throw new AppException(ErrorCodes.SignalSendDisconnected, "WebSocket 未连接，无法发送打洞信令");
+        }
+    }
+
+    /** 可被取消/网络切换立即打断的 attempt 退避等待。 */
+    private void sleepInterruptiblyForAttempt(long delayMs, long expectedGeneration)
+            throws RecoverySupersededException {
+        long deadline = SystemClock.elapsedRealtime() + Math.max(0L, delayMs);
+        while (SystemClock.elapsedRealtime() < deadline) {
+            ensureStartGeneration(expectedGeneration);
+            long remaining = deadline - SystemClock.elapsedRealtime();
+            if (remaining <= 0L) {
+                break;
+            }
+            try {
+                Thread.sleep(Math.min(200L, remaining));
+            } catch (InterruptedException e) {
+                ensureStartGeneration(expectedGeneration);
+                Thread.currentThread().interrupt();
+                throw new RecoverySupersededException();
+            }
+        }
+        ensureStartGeneration(expectedGeneration);
+    }
+
     /**
      * 带重试的 p2p/open。
      *
      * 背景：服务端「设备列表在线判断」（Redis TTL 120s）与「p2p/open 在线判断」
      * （内存 Hub 实时 WS + 心跳确认）使用两套数据源，常出现列表显示在线、但
-     * p2p/open 判定「设备不在线」(code=1054) 的竞态。安卓后台 Doze/待机也会偶发
-     * 掐断本机保活 WS，导致主动端自身被判离线。
+     * p2p/open 判定「设备不在线」(code=1054) 的竞态；此外移动弱网下偶发超时或 5xx。
      *
-     * 缓解：对 code=1054 按 1.5s/3s/4.5s 退避重试，期间本机 PresenceService 通常
-     * 已重连并完成首次心跳确认、或对端 WS 恢复，重试即可成功。最多 4 次（含首次），
-     * 总耗时约 9s，避免长时间卡住用户。其它错误（鉴权、参数等）不重试，直接抛出。
+     * 缓解：对 1054、超时、网络瞬断及服务端临时不可用按 1.5s/3s/4.5s 退避重试，
+     * 期间支持取消/网络切换立即打断；鉴权失败与明确业务拒绝直接抛出。
      */
-    private ApiClient.OpenResult openP2PWithRetry(String clientJobId, DeviceItem target) throws Exception {
+    private ApiClient.OpenResult openP2PWithRetry(String clientJobId, DeviceItem target,
+                                                  long expectedGeneration) throws Exception {
         // 退避间隔（毫秒）：首次失败后等待 1.5s 再重试，之后 3s、4.5s。
         final long[] backoffMs = {1500L, 3000L, 4500L};
         Exception lastError = null;
         for (int attempt = 0; attempt <= backoffMs.length; attempt++) {
+            ensureStartGeneration(expectedGeneration);
             try {
                 return apiClient.openP2P(clientJobId, target);
-            } catch (ApiClient.ApiException ae) {
-                lastError = ae;
-                if (ae.code != CODE_DEVICE_OFFLINE) {
-                    // 非在线状态相关的业务错误，不重试
-                    throw ae;
+            } catch (Exception error) {
+                lastError = error;
+                if (!TunnelAttemptRetryPolicy.shouldRetryOpenP2P(error, CODE_DEVICE_OFFLINE)) {
+                    throw error;
                 }
                 if (attempt >= backoffMs.length) {
-                    // 已用完重试次数
                     break;
                 }
-                Log.w(TAG, "p2p/open 报「设备不在线」(code=1054)，"
+                Log.w(TAG, "p2p/open 临时失败（" + safeErrorMessage(error) + "），"
                         + (attempt + 1) + "/" + backoffMs.length + " 次重试前先等待 "
                         + backoffMs[attempt] + "ms（期间确认本机 WS 在线）");
-                // 始终退避：即便本机 WS 在线，对端 WS 也可能正处于短暂离线窗口，
-                // 需要给它恢复时间。期间顺带等待本机保活 WS（重）连上（若它断了）。
-                sleepConfirmingWs(backoffMs[attempt]);
+                sleepConfirmingWs(backoffMs[attempt], expectedGeneration);
             }
         }
         throw lastError;
     }
 
     /**
-     * 固定睡眠 durationMs（用于重试退避），期间每 300ms 检查一次本机保活 WS：
-     * 若发现 WS 已断开，记一条日志便于排障（不缩短睡眠——退避时间是为对端恢复预留的）。
+     * 退避睡眠 durationMs，期间每 200ms 检查取消状态和本机保活 WS。
      */
-    private void sleepConfirmingWs(long durationMs) throws InterruptedException {
+    private void sleepConfirmingWs(long durationMs, long expectedGeneration)
+            throws RecoverySupersededException {
         WsConnection ws = WsConnection.get(this);
         boolean reportedDown = false;
-        long deadline = System.currentTimeMillis() + durationMs;
-        while (System.currentTimeMillis() < deadline) {
+        long deadline = SystemClock.elapsedRealtime() + durationMs;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            ensureStartGeneration(expectedGeneration);
             if (!reportedDown && !ws.isConnected()) {
                 Log.w(TAG, "退避期间本机 WS 未连接，等待 PresenceService 重连");
                 reportedDown = true;
             }
-            Thread.sleep(300);
+            long remaining = deadline - SystemClock.elapsedRealtime();
+            if (remaining <= 0L) {
+                break;
+            }
+            try {
+                Thread.sleep(Math.min(200L, remaining));
+            } catch (InterruptedException e) {
+                ensureStartGeneration(expectedGeneration);
+                Thread.currentThread().interrupt();
+                throw new RecoverySupersededException();
+            }
         }
+        ensureStartGeneration(expectedGeneration);
     }
 
     /**

@@ -115,9 +115,10 @@ final class TraversalClient implements AutoCloseable {
     }
     private void send(JSONObject frame) throws Exception {
         check.run();
-        if (!ws.sendNotifyWaitAck(opened.connectionId, peer, ApiClient.buildMessageId(), opened.accessGrant,
-                new JSONObject().put("type", "traversal").put("attempt_id", attempt).put("frame", frame).toString())) {
-            throw new AppException(ErrorCodes.SignalSendRejected, "traversal_signal_failed");
+        String sendError = ws.sendNotifyWaitAckError(opened.connectionId, peer, ApiClient.buildMessageId(), opened.accessGrant,
+                new JSONObject().put("type", "traversal").put("attempt_id", attempt).put("frame", frame).toString());
+        if (sendError != null) {
+            throw new AppException(sendError, "traversal_signal_failed");
         }
     }
     private static int stage(String kind) {

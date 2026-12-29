@@ -41,7 +41,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         target = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration ?? [:]
         job = Task {
           var initialCompleted = false
-          for recoveryAttempt in 0..<5 {
+          var initialAttempt = 0
+          let initialMaxAttempts = 5
+          let initialBackoffs = [3, 5, 8, 12]
+          var recoveryAttempt = 0
+          let recoveryMaxAttempts = 4
+          while current(expected) && !Task.isCancelled {
+            let attemptNumber = initialCompleted ? (recoveryAttempt + 1) : (initialAttempt + 1)
+            let maxAttempts = initialCompleted ? recoveryMaxAttempts : initialMaxAttempts
+            let suffix = attemptNumber > 1 ? "（第 \(attemptNumber)/\(maxAttempts) 次尝试）" : ""
             var opened: [String: Any] = [:]
             var reported = false
             do {
@@ -59,8 +67,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 request["server"] = session.server; request["access_token"] = session.accessToken
                 request["device_id"] = session.deviceID; request["device_uuid"] = session.deviceUUID
                 request["public_key"] = keypair["public_key"]; request["client_job_id"] = clientJob
+                request["attempt"] = attemptNumber; request["max_attempts"] = maxAttempts
                 for key in ["connection_id", "access_grant", "source_user_id", "source_username", "source_email"] { request[key] = opened[key] }
-                update(["state": "punching", "message": "正在交换密钥并建立 P2P 通道"], generation: expected)
+                update(["state": "punching", "message": "正在交换密钥并建立 P2P 通道\(suffix)"], generation: expected)
                 let raw = String(data: try JSONSerialization.data(withJSONObject: request), encoding: .utf8)!
                 let result: [String: Any] = try await withCheckedThrowingContinuation { continuation in
                     nativeQueue.async {
@@ -93,9 +102,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }, UInt(bitPattern: Unmanaged.passUnretained(self).toOpaque())) }
                 if let error = error { defer { p2p_wg_free(error) }; throw MobileError(message: String(cString: error)) }
                 readPackets(expected)
-                update(["state": "handshaking", "message": "正在等待 WireGuard 握手"], generation: expected)
+                update(["state": "handshaking", "message": "正在等待 WireGuard 握手\(suffix)"], generation: expected)
+                // 对齐桌面端与 Android：WireGuard 握手等待 30 秒（60 × 500ms）
                 var ready = false
-                for _ in 0..<30 {
+                for _ in 0..<60 {
                     guard current(expected) else { throw CancellationError() }
                     if counters()["last_handshake_time_sec", default: 0] > 0 { ready = true; break }
                     try await Task.sleep(nanoseconds: 500_000_000)
@@ -113,6 +123,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     "network": result["network"] ?? "udp4", "exposed_lan": networks.joined(separator: ","),
                     "connected_at": Int(Date().timeIntervalSince1970 * 1000)], generation: expected)
                 reasserting = false
+                recoveryAttempt = 0
                 if !initialCompleted { initialCompleted = true; completionHandler(nil) }
                 reported = true
                 try? await report(opened: opened, success: true, message: "")
@@ -125,9 +136,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     if !initialCompleted { completionHandler(CancellationError()) }
                     return
                 }
-                if initialCompleted && !(error is PeerStopped) && recoveryAttempt < 4 {
+                if !initialCompleted && Self.shouldRetryInitialAttempt(error) && initialAttempt + 1 < initialMaxAttempts {
+                    let delay = initialBackoffs[min(initialAttempt, initialBackoffs.count - 1)]
+                    initialAttempt += 1
+                    update(["state": "preparing", "message": "第 \(initialAttempt)/\(initialMaxAttempts) 次连接失败，\(delay) 秒后重试…"], generation: expected)
+                    try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
+                    if current(expected) && !Task.isCancelled { continue }
+                    if !initialCompleted { completionHandler(CancellationError()) }
+                    return
+                }
+                if initialCompleted && !(error is PeerStopped) && recoveryAttempt < recoveryMaxAttempts {
                     reasserting = true
-                    let delay = [3, 6, 12, 12][recoveryAttempt]
+                    let delay = [3, 6, 12, 12][min(recoveryAttempt, 3)]
+                    recoveryAttempt += 1
                     update(["state": "degraded", "message": "连接中断，\(delay) 秒后自动恢复"], generation: expected)
                     try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
                     if current(expected) && !Task.isCancelled { continue }
@@ -139,7 +160,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 return
             }
           }
+          if !initialCompleted { completionHandler(CancellationError()) }
         }
+    }
+    private static func shouldRetryInitialAttempt(_ error: Error) -> Bool {
+        if error is CancellationError || error is PeerStopped { return false }
+        let msg = error.localizedDescription
+        let terminalMarkers = ["未登录", "已取消", "拒绝", "审批", "不在线", "权限", "上限", "升级", "不一致"]
+        return !terminalMarkers.contains { msg.contains($0) }
     }
     private func nativeJSON(_ pointer: UnsafeMutablePointer<CChar>?, free: (UnsafeMutablePointer<CChar>?) -> Void) throws -> [String: Any] {
         guard let pointer = pointer else { throw MobileError(message: "原生模块未返回结果") }

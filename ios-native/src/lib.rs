@@ -30,6 +30,10 @@ fn runtime() -> &'static tokio::runtime::Runtime {
             .unwrap()
     })
 }
+fn default_attempt() -> u8 {
+    1
+}
+
 #[derive(Clone, Deserialize)]
 struct Config {
     server: String,
@@ -52,6 +56,10 @@ struct Config {
     prefer_ipv6: bool,
     #[serde(default)]
     prefer_tcp: bool,
+    #[serde(default = "default_attempt")]
+    attempt: u8,
+    #[serde(default = "default_attempt")]
+    max_attempts: u8,
 }
 struct Socket {
     config: Config,
@@ -378,8 +386,10 @@ async fn connect_inner(socket: Arc<Socket>, attempt: &str, token: &str) -> Resul
             Duration::from_secs(120),
         )
         .map_err(|e| e.to_string())?;
+    let attempt_num = c.attempt.max(1);
+    let max_attempts = c.max_attempts.max(attempt_num);
     socket.send(json!({"type":"attempt_start","protocol_version":1,"error_contract_version":1,
-        "client_job_id":c.client_job_id,"attempt_id":attempt,"attempt":1,"max_attempts":1,"punch_token":token,
+        "client_job_id":c.client_job_id,"attempt_id":attempt,"attempt":attempt_num,"max_attempts":max_attempts,"punch_token":token,
         "source_user_id":c.source_user_id,"source_username":c.source_username,"source_email":c.source_email,
         "source_device_name":c.device_name,"source_device_alias":"",
         "traversal_negotiation":{"version":2,"preferences":{"prefer_ipv6":c.prefer_ipv6,"prefer_tcp":c.prefer_tcp}},
