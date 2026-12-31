@@ -420,12 +420,12 @@ jobs:
           if-no-files-found: warn
 
   # push 触发的构建只能拿 zip 形态的 artifact（GitHub 平台机制，下载必为 zip）；
-  # 需要直接下载 .apk 原文件走这里：推 v* tag 自动建 Release，APK 作为
-  # Release 资产提供原始文件与直链（releases/download/v<版本>/p2pRemote-*.apk）
+  # 需要直接下载 .apk / .ipa 原文件走这里：推 v* tag 自动建 Release，产物作为
+  # Release 资产提供原始文件与直链（releases/download/v<版本>/p2pRemote-*）
   release:
     name: 发布 Release（tag 触发）
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: android-apk
+    needs: [android-apk, ios]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -447,9 +447,16 @@ jobs:
         with:
           name: p2pRemote-${{ needs.android-apk.outputs.version }}
 
-      - name: Attach APK to Release
+      - name: Download unsigned IPA artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: p2pRemote-ios-${{ needs.android-apk.outputs.version }}-unsigned
+
+      - name: Attach APK and unsigned IPA to Release
         uses: softprops/action-gh-release@v3
         with:
-          files: p2pRemote-*.apk
+          files: |
+            p2pRemote-*.apk
+            p2pRemote-ios-*-unsigned.ipa
           body_path: ${{ runner.temp }}/release-notes.md
           generate_release_notes: false
