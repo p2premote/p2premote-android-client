@@ -41,6 +41,9 @@ android {
             storePassword releaseSigning.storePassword
             keyAlias releaseSigning.keyAlias
             keyPassword releaseSigning.keyPassword
+            // Keep JAR (v1) signing next to v2: OEM installers such as ColorOS
+            // report a v2-only APK as having no signature file.
+            enableV1Signing true
         }
     }
     buildTypes {
