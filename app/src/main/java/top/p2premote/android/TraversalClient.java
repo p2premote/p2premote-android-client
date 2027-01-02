@@ -115,6 +115,8 @@ final class TraversalClient implements AutoCloseable {
     }
     private void send(JSONObject frame) throws Exception {
         check.run();
+        DiagLog.i(TAG, "traversal send attempt=" + attempt + " round=" + frame.optInt("round", 0)
+                + " kind=" + frame.optString("kind"));
         String sendError = ws.sendNotifyWaitAckError(opened.connectionId, peer, ApiClient.buildMessageId(), opened.accessGrant,
                 new JSONObject().put("type", "traversal").put("attempt_id", attempt).put("frame", frame).toString());
         if (sendError != null) {
@@ -146,6 +148,8 @@ final class TraversalClient implements AutoCloseable {
             if (frame == null) continue;
             int receivedRound = frame.optInt("round", 0);
             int receivedStage = stage(frame.optString("kind"));
+            DiagLog.i(TAG, "traversal receive attempt=" + attempt + " expected=" + round + "/" + kind
+                    + " actual=" + receivedRound + "/" + frame.optString("kind"));
             if (receivedRound < round || (receivedRound == round && receivedStage < stage(kind))) continue;
             if (receivedRound != round || !kind.equals(frame.optString("kind"))) throw new AppException(ErrorCodes.TraversalRoundSyncInvalidSequence, "invalid_traversal_sequence");
             return frame;
@@ -261,6 +265,9 @@ final class TraversalClient implements AutoCloseable {
             AppException localError = owned != null && !owned.getOK()
                     ? new AppException(owned.getErrorCode(), owned.getError()) : null;
             AppException roundError;
+            DiagLog.i(TAG, "traversal local result attempt=" + attempt + " round=" + round
+                    + " ok=" + (owned != null && owned.getOK())
+                    + " error=" + (localError == null ? "-" : localError.errorCode));
             boolean transferred = false;
             try {
                 check.run();
